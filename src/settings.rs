@@ -21,6 +21,9 @@ use crate::theme::{self, CustomTheme};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
+    /// One-time migration marker for newer UI defaults.
+    #[serde(default = "legacy_settings_version")]
+    pub ui_settings_version: u8,
     /// Minimising the window hides it to the tray instead of the taskbar.
     pub minimize_to_tray: bool,
     /// The window's X button hides it to the tray; File > Exit still quits.
@@ -132,7 +135,7 @@ impl Default for View {
             show_down_total: true,
             show_up_total: true,
             show_rule: true,
-            plot_fill: false,
+            plot_fill: true,
             plot_line_width: 1.0,
             history_secs: 120,
             always_on_top: false,
@@ -145,6 +148,7 @@ impl Default for View {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            ui_settings_version: 1,
             minimize_to_tray: false,
             close_to_tray: false,
             start_minimized: false,
@@ -175,10 +179,23 @@ pub fn load() -> Settings {
         }
     };
     // Editors and shells often write a UTF-8 byte order mark; it is not JSON.
-    serde_json::from_str(data.trim_start_matches('\u{feff}')).unwrap_or_else(|e| {
-        tracing::warn!("failed to parse {}: {e}; using defaults", path.display());
-        Settings::default()
-    })
+    let mut settings: Settings = serde_json::from_str(data.trim_start_matches('\u{feff}'))
+        .unwrap_or_else(|e| {
+            tracing::warn!("failed to parse {}: {e}; using defaults", path.display());
+            Settings::default()
+        });
+    if settings.ui_settings_version < 1 {
+        settings.view.plot_fill = true;
+        settings.ui_settings_version = 1;
+        if let Err(err) = save(&settings) {
+            tracing::warn!("failed to save migrated settings: {err}");
+        }
+    }
+    settings
+}
+
+fn legacy_settings_version() -> u8 {
+    0
 }
 
 /// Persist the settings as pretty JSON, creating the directory if needed.
@@ -214,6 +231,7 @@ mod tests {
             back,
             Settings {
                 close_to_tray: true,
+                ui_settings_version: 0,
                 ..Settings::default()
             }
         );
@@ -278,7 +296,8 @@ mod tests {
         let v = View::default();
         assert!(v.show_flows && v.show_down && v.show_up);
         assert!(v.show_down_total && v.show_up_total && v.show_rule);
-        assert!(!v.plot_fill && !v.always_on_top && !v.compact);
+        assert!(v.plot_fill);
+        assert!(!v.always_on_top && !v.compact);
         assert!(v.show_filter);
         assert_eq!(v.plot_line_width, 1.0);
         assert_eq!(v.history_secs, 120);

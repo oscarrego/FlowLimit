@@ -15,19 +15,17 @@ if not defined THROTTLE_VERSION (
 if not exist "%STAGE%" mkdir "%STAGE%"
 
 echo Building Throttle %THROTTLE_VERSION%...
-cargo build --release --bin throttle --bin throttle-uninstaller
+cargo build --release --bin throttle
 if errorlevel 1 exit /b %errorlevel%
 
 copy /y target\release\throttle.exe "%STAGE%\throttle.exe" >nul || exit /b 1
 copy /y vendor\WinDivert-2.2.2-A\x64\WinDivert.dll "%STAGE%\WinDivert.dll" >nul || exit /b 1
 copy /y vendor\WinDivert-2.2.2-A\x64\WinDivert64.sys "%STAGE%\WinDivert64.sys" >nul || exit /b 1
 copy /y vendor\WinDivert-2.2.2-A\LICENSE "%STAGE%\WinDivert-LICENSE.txt" >nul || exit /b 1
-copy /y target\release\throttle-uninstaller.exe "%OUT%\Throttle-Uninstall.exe" >nul || exit /b 1
-
 set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
 if not exist "%ISCC%" set "ISCC=%ProgramFiles%\Inno Setup 6\ISCC.exe"
 if not exist "%ISCC%" (
-  echo Install Inno Setup 6 to create the setup and one-click uninstaller.
+  echo Install Inno Setup 6 to create the setup installer.
   echo The release files are staged in "%STAGE%".
   exit /b 2
 )
@@ -35,6 +33,10 @@ if not exist "%ISCC%" (
 "%ISCC%" installer.iss
 if errorlevel 1 exit /b %errorlevel%
 echo.
-echo Build complete: %CD%\%OUT%
+echo App built successfully.
+echo Build output: %CD%\%OUT%
 echo Setup: %CD%\%OUT%\Throttle-Setup.exe
-echo One-click uninstaller: %CD%\%OUT%\Throttle-Uninstall.exe
+echo.
+echo Press any key to close this window, or wait 50 seconds.
+timeout /t 50 >nul
+exit /b 0

@@ -7,7 +7,7 @@ use crate::settings::View;
 use crate::units::{GB, KB, MB, TB, axis_rate};
 
 /// Fill opacity under the plot lines when "Filled area" is on.
-const PLOT_FILL_ALPHA: f32 = 0.15;
+const PLOT_FILL_ALPHA: f32 = 0.28;
 
 /// The plot both rate graphs share: no x axis labels, binary rate grid and
 /// labels on y, time axis zoom and pan only (the rate axis keeps fitting

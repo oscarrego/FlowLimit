@@ -29,8 +29,6 @@ const LINE_WIDTH_CHOICES: [(f32, &str); 3] = [(1.0, "1"), (2.0, "2"), (3.0, "3")
 
 /// Project links used by the Help menu and the About dialog.
 const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
-/// Where to support the project, linked from Help and About.
-const SUPPORT_URL: &str = "https://buymeacoffee.com/franwbu";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Version of the bundled WinDivert driver (see `vendor/`).
 const WINDIVERT_VERSION: &str = "2.2.2";
@@ -313,6 +311,8 @@ pub struct ThrottleApp {
     shutdown_sent: bool,
 
     settings: Settings,
+    device_name: String,
+    windows_version: String,
     /// Accent colours of the active theme (plots, rates, blocked rules).
     accents: theme::Accents,
     /// Palettes imported from colour theme files (`settings.custom_themes`).
@@ -364,6 +364,79 @@ enum UpdateInstall {
     Failed(String),
 }
 
+#[derive(Clone, Copy)]
+enum NavigationIcon {
+    Processes,
+    Themes,
+    View,
+    About,
+    More,
+    Settings,
+}
+
+/// Draw navigation symbols from egui primitives so they do not depend on
+/// unsupported Unicode glyphs or external SVG loading.
+fn draw_navigation_icon(
+    ui: &egui::Ui,
+    button: egui::Rect,
+    icon: NavigationIcon,
+    color: egui::Color32,
+) {
+    let painter = ui.painter();
+    let center = egui::pos2(button.left() + 23.0, button.center().y);
+    let stroke = egui::Stroke::new(1.6, color);
+    let line = |a: egui::Pos2, b: egui::Pos2| painter.line_segment([a, b], stroke);
+    match icon {
+        NavigationIcon::Processes => {
+            for (x, y) in [(-6.0, -5.0), (1.0, -5.0), (-6.0, 2.0), (1.0, 2.0)] {
+                let rect =
+                    egui::Rect::from_min_size(center + egui::vec2(x, y), egui::vec2(5.0, 5.0));
+                painter.rect_stroke(rect, 1.0, stroke, egui::StrokeKind::Inside);
+            }
+        }
+        NavigationIcon::Themes => {
+            painter.circle_stroke(center, 7.0, stroke);
+            painter.circle_filled(center + egui::vec2(-2.0, -2.0), 1.0, color);
+            painter.circle_filled(center + egui::vec2(3.0, -1.0), 1.0, color);
+            painter.circle_filled(center + egui::vec2(0.0, 3.0), 1.0, color);
+        }
+        NavigationIcon::View => {
+            for y in [-5.0, 0.0, 5.0] {
+                painter.circle_filled(center + egui::vec2(-6.0, y), 1.0, color);
+                line(center + egui::vec2(-2.0, y), center + egui::vec2(7.0, y));
+            }
+        }
+        NavigationIcon::About => {
+            painter.circle_stroke(center, 7.0, stroke);
+            painter.circle_filled(center + egui::vec2(0.0, -3.0), 1.0, color);
+            line(center + egui::vec2(0.0, 0.0), center + egui::vec2(0.0, 4.0));
+        }
+        NavigationIcon::More => {
+            for x in [-5.0, 0.0, 5.0] {
+                painter.circle_filled(center + egui::vec2(x, 0.0), 1.5, color);
+            }
+        }
+        NavigationIcon::Settings => {
+            painter.circle_stroke(center, 6.0, stroke);
+            painter.circle_stroke(center, 2.3, stroke);
+            for (dx, dy) in [
+                (0.0, -8.0),
+                (0.0, 8.0),
+                (-8.0, 0.0),
+                (8.0, 0.0),
+                (-5.7, -5.7),
+                (5.7, -5.7),
+                (-5.7, 5.7),
+                (5.7, 5.7),
+            ] {
+                let direction = egui::vec2(dx, dy);
+                let unit = direction.normalized();
+                line(center + unit * 6.0, center + unit * 8.0);
+            }
+        }
+    }
+}
+
 impl ThrottleApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -372,6 +445,7 @@ impl ThrottleApp {
         settings: Settings,
         start_hidden: bool,
     ) -> Self {
+        let (device_name, windows_version) = crate::device_info::detect();
         let (tray_tx, tray_rx) = crossbeam_channel::unbounded();
         // The tray starts with the stock icon; `restyle` below recolours it
         // when the theme's accents differ from the stock ones.
@@ -400,6 +474,8 @@ impl ThrottleApp {
             about_open: false,
             shutdown_sent: false,
             settings,
+            device_name,
+            windows_version,
             accents: theme::Accents::DEFAULT,
             custom_palettes,
             customise_open: false,
@@ -675,14 +751,110 @@ impl ThrottleApp {
     }
 
     fn draw_menu_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("menu_bar").show(ui, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("File", |ui| {
-                    if ui.button("Import theme...").clicked() {
+        egui::Panel::left("task_navigation")
+            .resizable(false)
+            .exact_size(190.0)
+            .show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 40.0;
+                ui.spacing_mut().button_padding = egui::vec2(10.0, 9.0);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.add_space(12.0);
+                let process = ui.add(
+                    egui::Button::new("       Processes")
+                        .min_size(egui::vec2(ui.available_width(), 40.0))
+                        .fill(egui::Color32::from_gray(53))
+                        .corner_radius(4.0),
+                );
+                draw_navigation_icon(
+                    ui,
+                    process.rect,
+                    NavigationIcon::Processes,
+                    ui.visuals().text_color(),
+                );
+                ui.add_space(5.0);
+
+                let (response, _) = egui::containers::menu::MenuButton::from_button(
+                    egui::Button::new("       Themes")
+                        .min_size(egui::vec2(ui.available_width(), 40.0))
+                        .frame_when_inactive(false),
+                )
+                .ui(ui, |ui| self.draw_themes_menu(ui));
+                draw_navigation_icon(
+                    ui,
+                    response.rect,
+                    NavigationIcon::Themes,
+                    ui.visuals().text_color(),
+                );
+
+                let (response, _) = egui::containers::menu::MenuButton::from_button(
+                    egui::Button::new("       View")
+                        .min_size(egui::vec2(ui.available_width(), 40.0))
+                        .frame_when_inactive(false),
+                )
+                .ui(ui, |ui| self.draw_view_menu(ui));
+                draw_navigation_icon(
+                    ui,
+                    response.rect,
+                    NavigationIcon::View,
+                    ui.visuals().text_color(),
+                );
+
+                let (response, _) = egui::containers::menu::MenuButton::from_button(
+                    egui::Button::new("       About")
+                        .min_size(egui::vec2(ui.available_width(), 40.0))
+                        .frame_when_inactive(false),
+                )
+                .ui(ui, |ui| {
+                    if ui.button("About Throttle").clicked() {
+                        self.about_open = true;
                         ui.close();
-                        self.import_theme(ui.ctx());
+                    }
+                    if ui.button("Documentation").clicked() {
+                        open_url(ui.ctx(), &format!("{REPO_URL}#readme"));
+                        ui.close();
+                    }
+                    if ui.button("Report issue").clicked() {
+                        open_url(ui.ctx(), &format!("{REPO_URL}/issues/new"));
+                        ui.close();
+                    }
+                    let update_label = match &self.update {
+                        Some(update) => format!("Update available: v{}…", update.version),
+                        None => "Check for updates…".to_string(),
+                    };
+                    if ui.button(update_label).clicked() {
+                        open_url(ui.ctx(), &format!("{REPO_URL}/releases/latest"));
+                        ui.close();
                     }
                     ui.separator();
+                    if ui.button("View license").clicked() {
+                        open_url(ui.ctx(), &format!("{REPO_URL}/blob/main/LICENSE"));
+                        ui.close();
+                    }
+                    if ui.button("Third party notices").clicked() {
+                        open_url(
+                            ui.ctx(),
+                            &format!("{REPO_URL}/blob/main/THIRD_PARTY_NOTICES.md"),
+                        );
+                        ui.close();
+                    }
+                });
+                draw_navigation_icon(
+                    ui,
+                    response.rect,
+                    NavigationIcon::About,
+                    ui.visuals().text_color(),
+                );
+
+                let (response, _) = egui::containers::menu::MenuButton::from_button(
+                    egui::Button::new("       More")
+                        .min_size(egui::vec2(ui.available_width(), 40.0))
+                        .frame_when_inactive(false),
+                )
+                .ui(ui, |ui| {
+                    if ui.button("Import theme…").clicked() {
+                        self.import_theme(ui.ctx());
+                        ui.close();
+                    }
                     if ui.button("Open rules file").clicked() {
                         open_path(&rules::rules_path());
                         ui.close();
@@ -701,57 +873,82 @@ impl ThrottleApp {
                         ui.close();
                     }
                 });
-                ui.menu_button("Settings", |ui| self.draw_settings_menu(ui));
-                // Menus close on any click by default; this one stays open
-                // so palettes can be cycled through, and its submenus inherit
-                // that. Surprise me and Customise close it explicitly.
-                let stay_open = egui::containers::menu::MenuConfig::new()
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-                egui::containers::menu::MenuButton::new("Themes")
-                    .config(stay_open)
-                    .ui(ui, |ui| self.draw_themes_menu(ui));
-                ui.menu_button("View", |ui| self.draw_view_menu(ui));
-                ui.menu_button("Help", |ui| {
-                    if ui.button("Documentation").clicked() {
-                        open_url(ui.ctx(), &format!("{REPO_URL}#readme"));
-                        ui.close();
-                    }
-                    if ui.button("Report issue").clicked() {
-                        open_url(ui.ctx(), &format!("{REPO_URL}/issues/new"));
-                        ui.close();
-                    }
-                    let update_label = match &self.update {
-                        Some(u) => format!("Update available: v{}\u{2026}", u.version),
-                        None => "Check for updates\u{2026}".to_string(),
-                    };
-                    if ui.button(update_label).clicked() {
-                        open_url(ui.ctx(), &format!("{REPO_URL}/releases/latest"));
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("View license").clicked() {
-                        open_url(ui.ctx(), &format!("{REPO_URL}/blob/main/LICENSE"));
-                        ui.close();
-                    }
-                    if ui.button("Third party notices").clicked() {
-                        open_url(
-                            ui.ctx(),
-                            &format!("{REPO_URL}/blob/main/THIRD_PARTY_NOTICES.md"),
-                        );
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Buy me a coffee").clicked() {
-                        open_url(ui.ctx(), SUPPORT_URL);
-                        ui.close();
-                    }
-                    if ui.button("About Throttle").clicked() {
-                        self.about_open = true;
-                        ui.close();
-                    }
+                draw_navigation_icon(
+                    ui,
+                    response.rect,
+                    NavigationIcon::More,
+                    ui.visuals().text_color(),
+                );
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    let (response, _) = egui::containers::menu::MenuButton::from_button(
+                        egui::Button::new("       Settings")
+                            .min_size(egui::vec2(ui.available_width(), 40.0))
+                            .frame_when_inactive(false),
+                    )
+                    .ui(ui, |ui| self.draw_settings_menu(ui));
+                    draw_navigation_icon(
+                        ui,
+                        response.rect,
+                        NavigationIcon::Settings,
+                        ui.visuals().text_color(),
+                    );
+                    ui.add_space(8.0);
+                    ui.weak(format!("Version {APP_VERSION}"));
                 });
             });
-        });
+    }
+
+    fn draw_task_header(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        egui::Panel::top("task_summary")
+            .resizable(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(300.0, ui.available_height().min(52.0)),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.add_space(7.0);
+                            ui.label(egui::RichText::new(&self.device_name).strong().size(15.0));
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&self.windows_version).weak().small(),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                    let metrics_size = ui.available_size();
+                    ui.allocate_ui_with_layout(
+                        metrics_size,
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_justify(true),
+                        |ui| {
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new("DOWNLOAD").weak().small());
+                                ui.label(
+                                    egui::RichText::new(crate::units::humanize_rate(
+                                        snap.total_down_rate,
+                                    ))
+                                    .color(self.accents.down),
+                                );
+                            });
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new("UPLOAD").weak().small());
+                                ui.label(
+                                    egui::RichText::new(crate::units::humanize_rate(
+                                        snap.total_up_rate,
+                                    ))
+                                    .color(self.accents.up),
+                                );
+                            });
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new("PROCESSES").weak().small());
+                                ui.label(snap.processes.len().to_string());
+                            });
+                        },
+                    );
+                });
+            });
     }
 
     fn draw_settings_menu(&mut self, ui: &mut egui::Ui) {
@@ -763,7 +960,9 @@ impl ThrottleApp {
                 .changed();
             changed |= ui
                 .checkbox(&mut self.settings.close_to_tray, "Close to tray")
-                .on_hover_text("The X button hides Throttle to the tray. File > Exit still quits.")
+                .on_hover_text(
+                    "The X button hides Throttle to the tray. Use More > Exit to quit completely.",
+                )
                 .changed();
             changed |= ui
                 .checkbox(&mut self.settings.start_minimized, "Start minimised")
@@ -1158,7 +1357,6 @@ impl ThrottleApp {
                     ui.hyperlink_to("GitHub", REPO_URL);
                     ui.hyperlink_to("Releases", format!("{REPO_URL}/releases"));
                     ui.hyperlink_to("Report issue", format!("{REPO_URL}/issues"));
-                    ui.hyperlink_to("Buy me a coffee", SUPPORT_URL);
                 });
                 ui.add_space(4.0);
                 ui.label(
@@ -1262,6 +1460,28 @@ impl ThrottleApp {
                     });
                 self.detail_plot_hint = PlotHint::from(&plot);
                 self.plot_context_menu(&plot.response, "detail_plot");
+
+                ui.add_space(10.0);
+                ui.columns(2, |columns| {
+                    if columns[0]
+                        .add_sized(
+                            [columns[0].available_width(), 36.0],
+                            egui::Button::new("↓  Set download limit"),
+                        )
+                        .clicked()
+                    {
+                        self.open_limit_modal(&key, &stats.name, Direction::Down);
+                    }
+                    if columns[1]
+                        .add_sized(
+                            [columns[1].available_width(), 36.0],
+                            egui::Button::new("↑  Set upload limit"),
+                        )
+                        .clicked()
+                    {
+                        self.open_limit_modal(&key, &stats.name, Direction::Up);
+                    }
+                });
             });
     }
 
@@ -2252,6 +2472,7 @@ impl eframe::App for ThrottleApp {
             self.focus_filter = true;
         }
 
+        self.draw_task_header(ui, &snap);
         self.draw_menu_bar(ui);
         self.draw_update_banner(ui);
         self.draw_finish_banner(ui);

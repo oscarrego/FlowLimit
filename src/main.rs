@@ -13,6 +13,7 @@
 mod appearance;
 mod autostart;
 mod backend;
+mod device_info;
 mod finish_watch;
 mod gui;
 mod icon;
@@ -159,8 +160,8 @@ fn main() -> eframe::Result {
     };
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([920.0, 620.0])
-            .with_min_inner_size([920.0, 620.0])
+            .with_inner_size([1240.0, 560.0])
+            .with_min_inner_size([1240.0, 560.0])
             .with_resizable(false)
             .with_maximize_button(false)
             .with_icon(app_icon)
