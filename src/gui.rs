@@ -36,6 +36,16 @@ const WINDIVERT_VERSION: &str = "2.2.2";
 /// How long a start in the tray waits for the taskbar before staying visible.
 const START_HIDDEN_WAIT: Duration = Duration::from_secs(60);
 
+/// Default inner window dimensions (compact width and shorter height so all
+/// table columns remain visible without excessive horizontal stretch).
+pub const WINDOW_WIDTH: f32 = 1150.0;
+pub const WINDOW_HEIGHT: f32 = 510.0;
+
+/// Width of the left navigation sidebar.
+const NAV_PANEL_WIDTH: f32 = 166.0;
+/// Default width of the right process detail panel.
+const DETAIL_PANEL_WIDTH: f32 = 304.0;
+
 /// Width reserved for the folder button in the detail panel header.
 const FOLDER_BUTTON_WIDTH: f32 = 44.0;
 
@@ -299,6 +309,14 @@ pub struct ThrottleApp {
     filter: String,
     /// Ctrl+F was pressed: focus the filter box when it is drawn.
     focus_filter: bool,
+    /// User-toggled freeze of the process table's row order.
+    freeze_sort: bool,
+    /// Whether the pointer is hovering/interacting with the table rows or menu.
+    table_interacting: bool,
+    /// Cached table body rect from the previous frame for hover detection.
+    table_body_rect: Option<egui::Rect>,
+    /// Last displayed order of process keys so rows stay pinned while frozen.
+    last_row_order: Vec<String>,
 
     limit_modal: Option<LimitModal>,
     finish_modal: Option<FinishModal>,
@@ -307,7 +325,8 @@ pub struct ThrottleApp {
     finish_watch: Option<FinishWatch>,
     /// Why the power action failed; shown in the banner until dismissed.
     finish_error: Option<String>,
-    about_open: bool,
+    active_tab: NavTab,
+    theme_category: ThemeCategory,
     shutdown_sent: bool,
 
     settings: Settings,
@@ -317,8 +336,6 @@ pub struct ThrottleApp {
     accents: theme::Accents,
     /// Palettes imported from colour theme files (`settings.custom_themes`).
     custom_palettes: Vec<theme::Palette>,
-    /// The Customise window is open.
-    customise_open: bool,
     /// Why the last theme import failed; shown until dismissed.
     import_error: Option<String>,
     /// No frame has run yet, so the window level is still to be applied.
@@ -364,8 +381,9 @@ enum UpdateInstall {
     Failed(String),
 }
 
-#[derive(Clone, Copy)]
-enum NavigationIcon {
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum NavTab {
+    #[default]
     Processes,
     Themes,
     View,
@@ -374,66 +392,320 @@ enum NavigationIcon {
     Settings,
 }
 
-/// Draw navigation symbols from egui primitives so they do not depend on
-/// unsupported Unicode glyphs or external SVG loading.
-fn draw_navigation_icon(
-    ui: &egui::Ui,
-    button: egui::Rect,
-    icon: NavigationIcon,
+impl NavTab {
+    fn label(self) -> &'static str {
+        match self {
+            NavTab::Processes => "Processes",
+            NavTab::Themes => "Themes",
+            NavTab::View => "View",
+            NavTab::About => "About",
+            NavTab::More => "More",
+            NavTab::Settings => "Settings",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ThemeCategory {
+    #[default]
+    All,
+    Editor,
+    Dark,
+    Light,
+    Imported,
+}
+
+/// Draw crisp vector icons inside a 16x16 box centred at `center`.
+fn draw_nav_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    tab: NavTab,
+    color: egui::Color32,
+    panel_fill: egui::Color32,
+) {
+    let stroke = egui::Stroke::new(1.5, color);
+    match tab {
+        NavTab::Processes => {
+            // 2x2 rounded grid tiles.
+            for (dx, dy) in [(-5.5, -5.5), (1.0, -5.5), (-5.5, 1.0), (1.0, 1.0)] {
+                let rect = egui::Rect::from_min_size(
+                    center + egui::vec2(dx, dy),
+                    egui::vec2(4.5, 4.5),
+                );
+                painter.rect_stroke(rect, 1.2, stroke, egui::StrokeKind::Middle);
+            }
+        }
+        NavTab::Themes => {
+            // Two overlapping theme swatch cards with a colour dot.
+            let back =
+                egui::Rect::from_center_size(center + egui::vec2(-2.0, -2.0), egui::vec2(8.5, 9.5));
+            let front =
+                egui::Rect::from_center_size(center + egui::vec2(2.0, 2.0), egui::vec2(8.5, 9.5));
+            painter.rect_stroke(back, 2.0, stroke, egui::StrokeKind::Middle);
+            painter.rect_filled(front, 2.0, panel_fill);
+            painter.rect_stroke(front, 2.0, stroke, egui::StrokeKind::Middle);
+            painter.circle_filled(front.center(), 1.5, color);
+        }
+        NavTab::View => {
+            // Eye outline with iris ring and pupil dot.
+            const STEPS: usize = 12;
+            let mut top = Vec::with_capacity(STEPS + 1);
+            let mut bottom = Vec::with_capacity(STEPS + 1);
+            for i in 0..=STEPS {
+                let t = i as f32 / STEPS as f32;
+                let x = (t - 0.5) * 14.0;
+                // Smooth arch peaking at 4.2 px in the centre, meeting at +/-7 px.
+                let arch = 4.2 * (std::f32::consts::PI * t).sin();
+                top.push(center + egui::vec2(x, -arch));
+                bottom.push(center + egui::vec2(x, arch));
+            }
+            painter.add(egui::Shape::line(top, stroke));
+            painter.add(egui::Shape::line(bottom, stroke));
+            painter.circle_stroke(center, 2.3, stroke);
+            painter.circle_filled(center, 0.9, color);
+        }
+        NavTab::About => {
+            // Circle with centred "i" stem and dot.
+            painter.circle_stroke(center, 6.8, stroke);
+            painter.circle_filled(center + egui::vec2(0.0, -3.0), 1.05, color);
+            painter.line_segment(
+                [center + egui::vec2(0.0, -0.5), center + egui::vec2(0.0, 3.6)],
+                egui::Stroke::new(1.6, color),
+            );
+        }
+        NavTab::More => {
+            // Three evenly spaced horizontal dots.
+            for dx in [-4.5, 0.0, 4.5] {
+                painter.circle_filled(center + egui::vec2(dx, 0.0), 1.4, color);
+            }
+        }
+        NavTab::Settings => {
+            // 8-tooth flat-topped gear polygon + centre ring.
+            const TEETH: usize = 8;
+            let mut points = Vec::with_capacity(TEETH * 4);
+            let r_in = 4.8;
+            let r_out = 7.0;
+            let half_tooth = 0.16;
+            let valley_start = 0.28;
+            for i in 0..TEETH {
+                let a = i as f32 * std::f32::consts::TAU / TEETH as f32;
+                let next_a = (i + 1) as f32 * std::f32::consts::TAU / TEETH as f32;
+                for (angle, r) in [
+                    (a - half_tooth, r_out),
+                    (a + half_tooth, r_out),
+                    (a + valley_start, r_in),
+                    (next_a - valley_start, r_in),
+                ] {
+                    points.push(center + egui::vec2(angle.cos() * r, angle.sin() * r));
+                }
+            }
+            painter.add(egui::Shape::closed_line(points, stroke));
+            painter.circle_stroke(center, 2.2, stroke);
+        }
+    }
+}
+
+/// Draw a sidebar navigation item with fixed icon slot and left-aligned text
+/// so labels never collide with icons regardless of label length.
+fn nav_button(
+    ui: &mut egui::Ui,
+    tab: NavTab,
+    selected: bool,
+    accent: egui::Color32,
+) -> egui::Response {
+    let desired = egui::vec2(ui.available_width(), 36.0);
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.visuals();
+        let hovered = response.hovered();
+        let bg = if selected {
+            if hovered {
+                visuals.widgets.hovered.weak_bg_fill
+            } else {
+                visuals.widgets.inactive.weak_bg_fill
+            }
+        } else if hovered {
+            visuals.widgets.hovered.weak_bg_fill
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let fg = if selected {
+            visuals.strong_text_color()
+        } else if hovered {
+            visuals.widgets.hovered.fg_stroke.color
+        } else {
+            visuals.text_color()
+        };
+        let radius = visuals.widgets.inactive.corner_radius;
+        let painter = ui.painter();
+        if bg != egui::Color32::TRANSPARENT {
+            painter.rect_filled(rect, radius, bg);
+        }
+        if selected {
+            let bar = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 3.0, rect.center().y),
+                egui::vec2(3.0, 18.0),
+            );
+            painter.rect_filled(bar, 1.5, accent);
+        }
+        let icon_center = egui::pos2(rect.left() + 21.0, rect.center().y);
+        draw_nav_icon(painter, icon_center, tab, fg, visuals.panel_fill);
+
+        let text_pos = egui::pos2(rect.left() + 38.0, rect.center().y);
+        let font_id = egui::TextStyle::Button.resolve(ui.style());
+        painter.text(text_pos, egui::Align2::LEFT_CENTER, tab.label(), font_id, fg);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[derive(Clone, Copy)]
+enum ActionButtonIcon {
+    Download,
+    Upload,
+    DisableRule,
+    EnableRule,
+    RemoveRule,
+}
+
+/// Draw crisp vector icons inside the detail panel's action buttons.
+fn draw_action_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    icon: ActionButtonIcon,
     color: egui::Color32,
 ) {
-    let painter = ui.painter();
-    let center = egui::pos2(button.left() + 23.0, button.center().y);
     let stroke = egui::Stroke::new(1.6, color);
-    let line = |a: egui::Pos2, b: egui::Pos2| painter.line_segment([a, b], stroke);
     match icon {
-        NavigationIcon::Processes => {
-            for (x, y) in [(-6.0, -5.0), (1.0, -5.0), (-6.0, 2.0), (1.0, 2.0)] {
-                let rect =
-                    egui::Rect::from_min_size(center + egui::vec2(x, y), egui::vec2(5.0, 5.0));
-                painter.rect_stroke(rect, 1.0, stroke, egui::StrokeKind::Inside);
-            }
+        ActionButtonIcon::Download => {
+            painter.line_segment(
+                [center + egui::vec2(0.0, -5.0), center + egui::vec2(0.0, 1.5)],
+                stroke,
+            );
+            painter.add(egui::Shape::line(
+                vec![
+                    center + egui::vec2(-3.2, -1.5),
+                    center + egui::vec2(0.0, 2.0),
+                    center + egui::vec2(3.2, -1.5),
+                ],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    center + egui::vec2(-4.8, 3.0),
+                    center + egui::vec2(-4.8, 4.8),
+                    center + egui::vec2(4.8, 4.8),
+                    center + egui::vec2(4.8, 3.0),
+                ],
+                stroke,
+            ));
         }
-        NavigationIcon::Themes => {
-            painter.circle_stroke(center, 7.0, stroke);
-            painter.circle_filled(center + egui::vec2(-2.0, -2.0), 1.0, color);
-            painter.circle_filled(center + egui::vec2(3.0, -1.0), 1.0, color);
-            painter.circle_filled(center + egui::vec2(0.0, 3.0), 1.0, color);
+        ActionButtonIcon::Upload => {
+            painter.line_segment(
+                [center + egui::vec2(0.0, 2.0), center + egui::vec2(0.0, -4.8)],
+                stroke,
+            );
+            painter.add(egui::Shape::line(
+                vec![
+                    center + egui::vec2(-3.2, -1.8),
+                    center + egui::vec2(0.0, -5.0),
+                    center + egui::vec2(3.2, -1.8),
+                ],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    center + egui::vec2(-4.8, 3.0),
+                    center + egui::vec2(-4.8, 4.8),
+                    center + egui::vec2(4.8, 4.8),
+                    center + egui::vec2(4.8, 3.0),
+                ],
+                stroke,
+            ));
         }
-        NavigationIcon::View => {
-            for y in [-5.0, 0.0, 5.0] {
-                painter.circle_filled(center + egui::vec2(-6.0, y), 1.0, color);
-                line(center + egui::vec2(-2.0, y), center + egui::vec2(7.0, y));
-            }
+        ActionButtonIcon::DisableRule => {
+            painter.circle_stroke(center, 5.2, stroke);
+            painter.line_segment(
+                [center + egui::vec2(-3.5, 3.5), center + egui::vec2(3.5, -3.5)],
+                stroke,
+            );
         }
-        NavigationIcon::About => {
-            painter.circle_stroke(center, 7.0, stroke);
-            painter.circle_filled(center + egui::vec2(0.0, -3.0), 1.0, color);
-            line(center + egui::vec2(0.0, 0.0), center + egui::vec2(0.0, 4.0));
+        ActionButtonIcon::EnableRule => {
+            painter.circle_stroke(center, 5.2, stroke);
+            painter.add(egui::Shape::line(
+                vec![
+                    center + egui::vec2(-2.4, 0.2),
+                    center + egui::vec2(-0.5, 2.2),
+                    center + egui::vec2(2.8, -2.0),
+                ],
+                stroke,
+            ));
         }
-        NavigationIcon::More => {
-            for x in [-5.0, 0.0, 5.0] {
-                painter.circle_filled(center + egui::vec2(x, 0.0), 1.5, color);
-            }
+        ActionButtonIcon::RemoveRule => {
+            painter.line_segment(
+                [center + egui::vec2(-4.0, -4.0), center + egui::vec2(4.0, 4.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + egui::vec2(4.0, -4.0), center + egui::vec2(-4.0, 4.0)],
+                stroke,
+            );
         }
-        NavigationIcon::Settings => {
-            painter.circle_stroke(center, 6.0, stroke);
-            painter.circle_stroke(center, 2.3, stroke);
-            for (dx, dy) in [
-                (0.0, -8.0),
-                (0.0, 8.0),
-                (-8.0, 0.0),
-                (8.0, 0.0),
-                (-5.7, -5.7),
-                (5.7, -5.7),
-                (-5.7, 5.7),
-                (5.7, 5.7),
-            ] {
-                let direction = egui::vec2(dx, dy);
-                let unit = direction.normalized();
-                line(center + unit * 6.0, center + unit * 8.0);
-            }
-        }
+    }
+}
+
+/// Action button with a crisp vector icon and centred label.
+fn detail_action_button(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    icon: ActionButtonIcon,
+    accent: egui::Color32,
+    enabled: bool,
+) -> egui::Response {
+    let desired = egui::vec2(width, 32.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(desired, sense);
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let (bg, bg_stroke, corner_radius, text_color, icon_color) = if enabled {
+            let v = ui.style().interact(&response);
+            (v.weak_bg_fill, v.bg_stroke, v.corner_radius, v.text_color(), accent)
+        } else {
+            let v = &ui.visuals().widgets.noninteractive;
+            let muted = ui.visuals().weak_text_color();
+            (
+                v.weak_bg_fill.gamma_multiply(0.5),
+                egui::Stroke::new(v.bg_stroke.width, v.bg_stroke.color.gamma_multiply(0.45)),
+                v.corner_radius,
+                muted,
+                muted,
+            )
+        };
+        painter.rect(rect, corner_radius, bg, bg_stroke, egui::StrokeKind::Inside);
+
+        let font_id = egui::TextStyle::Button.resolve(ui.style());
+        let galley = painter.layout_no_wrap(label.to_string(), font_id, text_color);
+        let icon_width = 12.0;
+        let gap = 5.0;
+        let content_width = icon_width + gap + galley.size().x;
+        let start_x = (rect.center().x - content_width * 0.5).max(rect.left() + 6.0);
+        let icon_center = egui::pos2(start_x + icon_width * 0.5, rect.center().y);
+        draw_action_icon(painter, icon_center, icon, icon_color);
+
+        let text_pos = egui::pos2(
+            start_x + icon_width + gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, text_color);
+    }
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
     }
 }
 
@@ -467,18 +739,22 @@ impl ThrottleApp {
             selected: None,
             filter: String::new(),
             focus_filter: false,
+            freeze_sort: false,
+            table_interacting: false,
+            table_body_rect: None,
+            last_row_order: Vec::new(),
             limit_modal: None,
             finish_modal: None,
             finish_watch: None,
             finish_error: None,
-            about_open: false,
+            active_tab: NavTab::Processes,
+            theme_category: ThemeCategory::All,
             shutdown_sent: false,
             settings,
             device_name,
             windows_version,
             accents: theme::Accents::DEFAULT,
             custom_palettes,
-            customise_open: false,
             import_error: None,
             first_frame: true,
             detail_plot_hint: PlotHint::default(),
@@ -746,6 +1022,7 @@ impl ThrottleApp {
                 table.sort = col;
                 table.descending = true;
             }
+            self.last_row_order.clear();
             self.save_settings();
         }
     }
@@ -753,147 +1030,35 @@ impl ThrottleApp {
     fn draw_menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::left("task_navigation")
             .resizable(false)
-            .exact_size(190.0)
+            .exact_size(NAV_PANEL_WIDTH)
             .show(ui, |ui| {
-                ui.spacing_mut().interact_size.y = 40.0;
-                ui.spacing_mut().button_padding = egui::vec2(10.0, 9.0);
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.add_space(12.0);
-                let process = ui.add(
-                    egui::Button::new("       Processes")
-                        .min_size(egui::vec2(ui.available_width(), 40.0))
-                        .fill(egui::Color32::from_gray(53))
-                        .corner_radius(4.0),
-                );
-                draw_navigation_icon(
-                    ui,
-                    process.rect,
-                    NavigationIcon::Processes,
-                    ui.visuals().text_color(),
-                );
-                ui.add_space(5.0);
-
-                let (response, _) = egui::containers::menu::MenuButton::from_button(
-                    egui::Button::new("       Themes")
-                        .min_size(egui::vec2(ui.available_width(), 40.0))
-                        .frame_when_inactive(false),
-                )
-                .ui(ui, |ui| self.draw_themes_menu(ui));
-                draw_navigation_icon(
-                    ui,
-                    response.rect,
-                    NavigationIcon::Themes,
-                    ui.visuals().text_color(),
-                );
-
-                let (response, _) = egui::containers::menu::MenuButton::from_button(
-                    egui::Button::new("       View")
-                        .min_size(egui::vec2(ui.available_width(), 40.0))
-                        .frame_when_inactive(false),
-                )
-                .ui(ui, |ui| self.draw_view_menu(ui));
-                draw_navigation_icon(
-                    ui,
-                    response.rect,
-                    NavigationIcon::View,
-                    ui.visuals().text_color(),
-                );
-
-                let (response, _) = egui::containers::menu::MenuButton::from_button(
-                    egui::Button::new("       About")
-                        .min_size(egui::vec2(ui.available_width(), 40.0))
-                        .frame_when_inactive(false),
-                )
-                .ui(ui, |ui| {
-                    if ui.button("About Throttle").clicked() {
-                        self.about_open = true;
-                        ui.close();
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.add_space(10.0);
+                for tab in [
+                    NavTab::Processes,
+                    NavTab::Themes,
+                    NavTab::View,
+                    NavTab::About,
+                    NavTab::More,
+                ] {
+                    if nav_button(ui, tab, self.active_tab == tab, self.accents.up).clicked() {
+                        self.active_tab = tab;
                     }
-                    if ui.button("Documentation").clicked() {
-                        open_url(ui.ctx(), &format!("{REPO_URL}#readme"));
-                        ui.close();
-                    }
-                    if ui.button("Report issue").clicked() {
-                        open_url(ui.ctx(), &format!("{REPO_URL}/issues/new"));
-                        ui.close();
-                    }
-                    let update_label = match &self.update {
-                        Some(update) => format!("Update available: v{}…", update.version),
-                        None => "Check for updates…".to_string(),
-                    };
-                    if ui.button(update_label).clicked() {
-                        open_url(ui.ctx(), &format!("{REPO_URL}/releases/latest"));
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("View license").clicked() {
-                        open_url(ui.ctx(), &format!("{REPO_URL}/blob/main/LICENSE"));
-                        ui.close();
-                    }
-                    if ui.button("Third party notices").clicked() {
-                        open_url(
-                            ui.ctx(),
-                            &format!("{REPO_URL}/blob/main/THIRD_PARTY_NOTICES.md"),
-                        );
-                        ui.close();
-                    }
-                });
-                draw_navigation_icon(
-                    ui,
-                    response.rect,
-                    NavigationIcon::About,
-                    ui.visuals().text_color(),
-                );
-
-                let (response, _) = egui::containers::menu::MenuButton::from_button(
-                    egui::Button::new("       More")
-                        .min_size(egui::vec2(ui.available_width(), 40.0))
-                        .frame_when_inactive(false),
-                )
-                .ui(ui, |ui| {
-                    if ui.button("Import theme…").clicked() {
-                        self.import_theme(ui.ctx());
-                        ui.close();
-                    }
-                    if ui.button("Open rules file").clicked() {
-                        open_path(&rules::rules_path());
-                        ui.close();
-                    }
-                    if ui.button("Open log file").clicked() {
-                        open_path(&rules::config_dir().join("throttle.log"));
-                        ui.close();
-                    }
-                    if ui.button("Open data folder").clicked() {
-                        open_path(&rules::config_dir());
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Exit").clicked() {
-                        self.exit(ui.ctx());
-                        ui.close();
-                    }
-                });
-                draw_navigation_icon(
-                    ui,
-                    response.rect,
-                    NavigationIcon::More,
-                    ui.visuals().text_color(),
-                );
+                }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    let (response, _) = egui::containers::menu::MenuButton::from_button(
-                        egui::Button::new("       Settings")
-                            .min_size(egui::vec2(ui.available_width(), 40.0))
-                            .frame_when_inactive(false),
-                    )
-                    .ui(ui, |ui| self.draw_settings_menu(ui));
-                    draw_navigation_icon(
+                    ui.add_space(6.0);
+                    if nav_button(
                         ui,
-                        response.rect,
-                        NavigationIcon::Settings,
-                        ui.visuals().text_color(),
-                    );
-                    ui.add_space(8.0);
+                        NavTab::Settings,
+                        self.active_tab == NavTab::Settings,
+                        self.accents.up,
+                    )
+                    .clicked()
+                    {
+                        self.active_tab = NavTab::Settings;
+                    }
+                    ui.add_space(6.0);
                     ui.weak(format!("Version {APP_VERSION}"));
                 });
             });
@@ -903,13 +1068,19 @@ impl ThrottleApp {
         egui::Panel::top("task_summary")
             .resizable(false)
             .show(ui, |ui| {
+                let bar_rect = ui.available_rect_before_wrap();
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(300.0, ui.available_height().min(52.0)),
+                        egui::vec2(210.0, 44.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            ui.add_space(7.0);
-                            ui.label(egui::RichText::new(&self.device_name).strong().size(15.0));
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&self.device_name).strong().size(15.0),
+                                )
+                                .truncate(),
+                            );
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(&self.windows_version).weak().small(),
@@ -918,134 +1089,252 @@ impl ThrottleApp {
                             );
                         },
                     );
-                    let metrics_size = ui.available_size();
+
+                    // Centre the three live totals horizontally in the top bar.
+                    let metric_col_w = 88.0;
+                    let metric_gap = 16.0;
+                    let group_w = metric_col_w * 3.0 + metric_gap * 2.0;
+                    let target_left = bar_rect.center().x - group_w * 0.5;
+                    let lead = (target_left - ui.cursor().left()).max(12.0);
+                    ui.add_space(lead);
+
                     ui.allocate_ui_with_layout(
-                        metrics_size,
-                        egui::Layout::left_to_right(egui::Align::Center).with_main_justify(true),
+                        egui::vec2(group_w, 44.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.vertical(|ui| {
-                                ui.label(egui::RichText::new("DOWNLOAD").weak().small());
-                                ui.label(
-                                    egui::RichText::new(crate::units::humanize_rate(
-                                        snap.total_down_rate,
-                                    ))
-                                    .color(self.accents.down),
+                            ui.spacing_mut().item_spacing.x = metric_gap;
+                            for (title, value, colour) in [
+                                (
+                                    "DOWNLOAD",
+                                    crate::units::humanize_rate(snap.total_down_rate),
+                                    Some(self.accents.down),
+                                ),
+                                (
+                                    "UPLOAD",
+                                    crate::units::humanize_rate(snap.total_up_rate),
+                                    Some(self.accents.up),
+                                ),
+                                ("PROCESSES", snap.processes.len().to_string(), None),
+                            ] {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(metric_col_w, 36.0),
+                                    egui::Layout::top_down(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(egui::RichText::new(title).weak().small());
+                                        let rt = match colour {
+                                            Some(c) => egui::RichText::new(value).color(c),
+                                            None => egui::RichText::new(value),
+                                        };
+                                        ui.label(rt);
+                                    },
                                 );
-                            });
-                            ui.vertical(|ui| {
-                                ui.label(egui::RichText::new("UPLOAD").weak().small());
-                                ui.label(
-                                    egui::RichText::new(crate::units::humanize_rate(
-                                        snap.total_up_rate,
-                                    ))
-                                    .color(self.accents.up),
-                                );
-                            });
-                            ui.vertical(|ui| {
-                                ui.label(egui::RichText::new("PROCESSES").weak().small());
-                                ui.label(snap.processes.len().to_string());
-                            });
+                            }
                         },
                     );
                 });
             });
     }
 
-    fn draw_settings_menu(&mut self, ui: &mut egui::Ui) {
-        let mut changed = false;
-        ui.add_enabled_ui(self.tray.is_some(), |ui| {
-            changed |= ui
-                .checkbox(&mut self.settings.minimize_to_tray, "Minimise to tray")
-                .on_hover_text("Minimising hides Throttle to the tray instead of the taskbar.")
-                .changed();
-            changed |= ui
-                .checkbox(&mut self.settings.close_to_tray, "Close to tray")
-                .on_hover_text(
-                    "The X button hides Throttle to the tray. Use More > Exit to quit completely.",
-                )
-                .changed();
-            changed |= ui
-                .checkbox(&mut self.settings.start_minimized, "Start minimised")
-                .on_hover_text("Open in the tray instead of a window.")
-                .changed();
-        })
-        .response
-        .on_disabled_hover_text("The system tray is unavailable.");
-        if changed {
-            self.save_settings();
-        }
+    fn draw_settings_page(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(6.0);
+                    ui.heading("Settings");
+                    ui.weak("System tray and Windows startup behaviour.");
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
 
-        ui.separator();
-        let mut autostart = self.autostart.unwrap_or(false);
-        let toggled = ui
-            .add_enabled(
-                self.autostart.is_some(),
-                egui::Checkbox::new(&mut autostart, "Launch at startup"),
-            )
-            .on_hover_text("Start Throttle in the tray when you sign in to Windows.")
-            .changed();
-        if toggled {
-            self.set_autostart(autostart);
-        }
-        if let Some(e) = &self.autostart_error {
-            ui.label(egui::RichText::new(e).small().color(self.accents.block));
-        }
-    }
+                    ui.label(egui::RichText::new("System tray").strong());
+                    ui.add_space(4.0);
+                    let mut changed = false;
+                    ui.add_enabled_ui(self.tray.is_some(), |ui| {
+                        changed |= ui
+                            .checkbox(&mut self.settings.minimize_to_tray, "Minimise to tray")
+                            .changed();
+                        ui.weak("Minimising hides Throttle to the tray instead of the taskbar.");
+                        ui.add_space(6.0);
 
-    fn draw_themes_menu(&mut self, ui: &mut egui::Ui) {
-        for (id, label) in theme::BUILTIN {
-            self.theme_row(ui, id, label, None);
-        }
-        ui.separator();
-        type InGroup = fn(&theme::Palette) -> bool;
-        let groups: [(&str, InGroup); 3] = [
-            ("Editor", |p| p.source == theme::Source::Editor),
-            ("Dark", |p| p.source == theme::Source::Community && p.dark),
-            ("Light", |p| p.source == theme::Source::Community && !p.dark),
-        ];
-        for (title, in_group) in groups {
-            ui.menu_button(title, |ui| {
-                for palette in theme::builtin().filter(|p| in_group(p)) {
-                    self.theme_row(ui, &palette.id, &palette.label, Some(palette));
-                }
-            });
-        }
-        if !self.custom_palettes.is_empty() {
-            ui.menu_button("Imported", |ui| self.draw_imported_menu(ui));
-        }
-        ui.separator();
-        if ui.button("Surprise me").clicked() {
-            self.surprise_me(ui.ctx());
-            ui.close();
-        }
-        if ui.button("Customise...").clicked() {
-            self.customise_open = true;
-            ui.close();
-        }
-    }
+                        changed |= ui
+                            .checkbox(&mut self.settings.close_to_tray, "Close to tray")
+                            .changed();
+                        ui.weak(
+                            "The X button hides Throttle to the tray. Use More > Exit to quit completely.",
+                        );
+                        ui.add_space(6.0);
 
-    /// The Imported submenu: one row per imported palette, then a Remove
-    /// submenu listing them again.
-    fn draw_imported_menu(&mut self, ui: &mut egui::Ui) {
-        // Cloned so the rows can borrow `self` mutably; the list is short.
-        let custom = self.custom_palettes.clone();
-        for palette in &custom {
-            self.theme_row(ui, &palette.id, &palette.label, Some(palette));
-        }
-        ui.separator();
-        ui.menu_button("Remove", |ui| {
-            for palette in &custom {
-                if ui.button(palette.label.as_ref()).clicked() {
-                    self.remove_custom_theme(ui.ctx(), &palette.id);
-                    ui.close();
-                }
-            }
+                        changed |= ui
+                            .checkbox(&mut self.settings.start_minimized, "Start minimised")
+                            .changed();
+                        ui.weak("Open in the tray instead of a window.");
+                    })
+                    .response
+                    .on_disabled_hover_text("The system tray is unavailable.");
+                    if changed {
+                        self.save_settings();
+                    }
+
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    ui.label(egui::RichText::new("Windows startup").strong());
+                    ui.add_space(4.0);
+                    let mut autostart = self.autostart.unwrap_or(false);
+                    let toggled = ui
+                        .add_enabled(
+                            self.autostart.is_some(),
+                            egui::Checkbox::new(&mut autostart, "Launch at startup"),
+                        )
+                        .changed();
+                    ui.weak("Start Throttle in the tray when you sign in to Windows.");
+                    if toggled {
+                        self.set_autostart(autostart);
+                    }
+                    if let Some(e) = &self.autostart_error {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(e).color(self.accents.block));
+                    }
+                });
         });
     }
 
-    /// One Themes menu row: a swatch for palettes, then the radio label. An
-    /// unknown stored id simply leaves no row checked. Clicking applies the
-    /// theme but leaves the menu open.
+    fn draw_themes_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.heading("Themes");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Import theme\u{2026}").clicked() {
+                        self.import_theme(&ctx);
+                    }
+                    if ui.button("Surprise me").clicked() {
+                        self.surprise_me(&ctx);
+                    }
+                });
+            });
+            ui.weak("Pick a colour palette and customise the look of Throttle.");
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            if self.custom_palettes.is_empty() && self.theme_category == ThemeCategory::Imported {
+                self.theme_category = ThemeCategory::All;
+            }
+
+            ui.columns(2, |columns| {
+                // Left column: theme palette picker.
+                columns[0].vertical(|ui| {
+                    ui.label(egui::RichText::new("Colour palette").strong());
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let mut cats = vec![
+                            (ThemeCategory::All, "All"),
+                            (ThemeCategory::Editor, "Editor"),
+                            (ThemeCategory::Dark, "Dark"),
+                            (ThemeCategory::Light, "Light"),
+                        ];
+                        if !self.custom_palettes.is_empty() {
+                            cats.push((ThemeCategory::Imported, "Imported"));
+                        }
+                        for (cat, label) in cats {
+                            ui.selectable_value(&mut self.theme_category, cat, label);
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("themes_palette_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if self.theme_category == ThemeCategory::All {
+                                ui.weak("Built-in");
+                                for (id, label) in theme::BUILTIN {
+                                    self.theme_row(ui, id, label, None);
+                                }
+                                ui.add_space(8.0);
+                            }
+
+                            type InGroup = fn(&theme::Palette) -> bool;
+                            let groups: [(ThemeCategory, &str, InGroup); 3] = [
+                                (ThemeCategory::Editor, "Editor", |p| {
+                                    p.source == theme::Source::Editor
+                                }),
+                                (ThemeCategory::Dark, "Dark", |p| {
+                                    p.source == theme::Source::Community && p.dark
+                                }),
+                                (ThemeCategory::Light, "Light", |p| {
+                                    p.source == theme::Source::Community && !p.dark
+                                }),
+                            ];
+                            for (cat, title, in_group) in groups {
+                                if self.theme_category == ThemeCategory::All
+                                    || self.theme_category == cat
+                                {
+                                    ui.weak(title);
+                                    for palette in theme::builtin().filter(|p| in_group(p)) {
+                                        self.theme_row(
+                                            ui,
+                                            &palette.id,
+                                            &palette.label,
+                                            Some(palette),
+                                        );
+                                    }
+                                    ui.add_space(8.0);
+                                }
+                            }
+
+                            if !self.custom_palettes.is_empty()
+                                && (self.theme_category == ThemeCategory::All
+                                    || self.theme_category == ThemeCategory::Imported)
+                            {
+                                ui.weak("Imported");
+                                let custom = self.custom_palettes.clone();
+                                for palette in &custom {
+                                    ui.horizontal(|ui| {
+                                        self.theme_row(
+                                            ui,
+                                            &palette.id,
+                                            &palette.label,
+                                            Some(palette),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("Remove").clicked() {
+                                                    self.remove_custom_theme(&ctx, &palette.id);
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                            }
+                        });
+                });
+
+                // Right column: appearance customisation.
+                columns[1].vertical(|ui| {
+                    ui.label(egui::RichText::new("Customise").strong());
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("themes_customise_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if appearance::customise_ui(ui, &mut self.settings.appearance) {
+                                self.restyle(&ctx);
+                                self.save_settings();
+                            }
+                        });
+                });
+            });
+        });
+    }
+
+    /// One theme row: a swatch for palettes, then the radio label. Clicking
+    /// applies the theme immediately.
     fn theme_row(
         &mut self,
         ui: &mut egui::Ui,
@@ -1064,8 +1353,6 @@ impl ThrottleApp {
             }
             None => ui.radio(selected, label).clicked(),
         };
-        // The Themes menu is set to stay open (see `draw_menu_bar`), so
-        // palettes can be cycled through in one go.
         if clicked && !selected {
             self.settings.theme = id.to_string();
             self.restyle(ui.ctx());
@@ -1087,7 +1374,7 @@ impl ThrottleApp {
         self.save_settings();
     }
 
-    /// File > Import theme...: pick a colour theme JSON file, add it to the
+    /// Import theme...: pick a colour theme JSON file, add it to the
     /// imported palettes and switch to it. A failure opens the error window.
     fn import_theme(&mut self, ctx: &egui::Context) {
         let Some(path) = rfd::FileDialog::new()
@@ -1135,36 +1422,92 @@ impl ThrottleApp {
         self.save_settings();
     }
 
-    fn draw_view_menu(&mut self, ui: &mut egui::Ui) {
-        let mut changed = false;
-        let view = &mut self.settings.view;
-        ui.menu_button("Columns", |ui| {
-            for (show, label) in [
-                (&mut view.show_flows, "Flows"),
-                (&mut view.show_down, "Down"),
-                (&mut view.show_up, "Up"),
-                (&mut view.show_down_total, "Total down"),
-                (&mut view.show_up_total, "Total up"),
-                (&mut view.show_rule, "Rule"),
-            ] {
-                changed |= ui.checkbox(show, label).changed();
-            }
+    fn draw_view_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(6.0);
+                    ui.heading("View");
+                    ui.weak("Choose which table columns, plot options, and window flags are active.");
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    let mut changed = false;
+                    let mut on_top_changed = false;
+
+                    ui.columns(2, |columns| {
+                        columns[0].vertical(|ui| {
+                            ui.label(egui::RichText::new("Process table columns").strong());
+                            ui.add_space(4.0);
+                            let view = &mut self.settings.view;
+                            for (show, label) in [
+                                (&mut view.show_flows, "Flows"),
+                                (&mut view.show_down, "Down"),
+                                (&mut view.show_up, "Up"),
+                                (&mut view.show_down_total, "Total down"),
+                                (&mut view.show_up_total, "Total up"),
+                                (&mut view.show_rule, "Rule"),
+                            ] {
+                                changed |= ui.checkbox(show, label).changed();
+                            }
+                            ui.add_space(4.0);
+                            ui.weak("The Process column is always shown.");
+                        });
+
+                        columns[1].vertical(|ui| {
+                            ui.label(egui::RichText::new("Window & filter").strong());
+                            ui.add_space(4.0);
+                            on_top_changed = ui
+                                .checkbox(&mut self.settings.view.always_on_top, "Always on top")
+                                .changed();
+                            changed |= on_top_changed;
+                            changed |= ui
+                                .checkbox(&mut self.settings.view.show_filter, "Show filter box")
+                                .changed();
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.settings.table.active_only,
+                                    "Active processes only",
+                                )
+                                .changed();
+
+                            ui.add_space(12.0);
+                            ui.label(egui::RichText::new("History plot").strong());
+                            ui.add_space(4.0);
+                            changed |= ui
+                                .checkbox(&mut self.settings.view.plot_fill, "Filled area")
+                                .changed();
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Line width");
+                                for (width, label) in LINE_WIDTH_CHOICES {
+                                    changed |= ui
+                                        .radio_value(
+                                            &mut self.settings.view.plot_line_width,
+                                            width,
+                                            label,
+                                        )
+                                        .changed();
+                                }
+                            });
+                            ui.add_space(6.0);
+                            if ui.button("Reset plot zoom").clicked() {
+                                plot::reset_view(&ctx, "detail_plot");
+                            }
+                        });
+                    });
+
+                    if on_top_changed {
+                        self.send_window_level(&ctx);
+                    }
+                    if changed {
+                        self.save_settings();
+                    }
+                });
         });
-        ui.menu_button("Plot", |ui| {
-            changed |= plot_options(ui, view);
-        });
-        ui.separator();
-        let on_top_changed = ui
-            .checkbox(&mut view.always_on_top, "Always on top")
-            .changed();
-        changed |= on_top_changed;
-        changed |= ui.checkbox(&mut view.show_filter, "Filter box").changed();
-        if on_top_changed {
-            self.send_window_level(ui.ctx());
-        }
-        if changed {
-            self.save_settings();
-        }
     }
 
     /// Right click menu for the process history plot.
@@ -1179,28 +1522,6 @@ impl ThrottleApp {
                 self.save_settings();
             }
         });
-    }
-
-    /// The Customise window: appearance options on top of the theme.
-    fn draw_customise_window(&mut self, ctx: &egui::Context) {
-        if !self.customise_open {
-            return;
-        }
-        let mut open = true;
-        let changed = egui::Window::new("Customise")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                appearance::customise_ui(ui, &mut self.settings.appearance)
-            })
-            .and_then(|r| r.inner)
-            .unwrap_or(false);
-        self.customise_open = open;
-        if changed {
-            self.restyle(ctx);
-            self.save_settings();
-        }
     }
 
     /// The "Import failed" window, shown while `import_error` is set.
@@ -1314,58 +1635,145 @@ impl ThrottleApp {
         });
     }
 
-    fn draw_about(&mut self, ctx: &egui::Context) {
-        if !self.about_open {
-            return;
-        }
-        let mut open = true;
-        egui::Window::new("About Throttle")
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
+    fn draw_about_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                     ui.add_space(6.0);
-                    ui.heading("Throttle");
-                    ui.label(egui::RichText::new(format!("Version {APP_VERSION}")).strong());
-                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.heading("About Throttle");
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(format!("v{APP_VERSION}")).strong());
+                    });
                     ui.label(env!("CARGO_PKG_DESCRIPTION"));
                     ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    egui::Grid::new("about_grid")
+                        .num_columns(2)
+                        .min_col_width(110.0)
+                        .spacing([24.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Packet driver");
+                            ui.label(format!("WinDivert {WINDIVERT_VERSION}"));
+                            ui.end_row();
+                            ui.label("UI toolkit");
+                            ui.label("egui / eframe");
+                            ui.end_row();
+                            ui.label("License");
+                            ui.label(env!("CARGO_PKG_LICENSE"));
+                            ui.end_row();
+                            ui.label("Device");
+                            ui.label(format!("{} ({})", self.device_name, self.windows_version));
+                            ui.end_row();
+                            ui.label("Data folder");
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(rules::config_dir().display().to_string())
+                                        .weak()
+                                        .small(),
+                                );
+                                if ui.small_button("Open").clicked() {
+                                    open_path(&rules::config_dir());
+                                }
+                            });
+                            ui.end_row();
+                        });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    ui.label(egui::RichText::new("Updates & Links").strong());
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let update_label = match &self.update {
+                            Some(update) => format!("Update available: v{}\u{2026}", update.version),
+                            None => "Check for updates\u{2026}".to_string(),
+                        };
+                        if ui.button(update_label).clicked() {
+                            open_url(&ctx, &format!("{REPO_URL}/releases/latest"));
+                        }
+                        if ui.button("Documentation").clicked() {
+                            open_url(&ctx, &format!("{REPO_URL}#readme"));
+                        }
+                        if ui.button("GitHub").clicked() {
+                            open_url(&ctx, REPO_URL);
+                        }
+                        if ui.button("Releases").clicked() {
+                            open_url(&ctx, &format!("{REPO_URL}/releases"));
+                        }
+                        if ui.button("Report issue").clicked() {
+                            open_url(&ctx, &format!("{REPO_URL}/issues/new"));
+                        }
+                        if ui.button("View license").clicked() {
+                            open_url(&ctx, &format!("{REPO_URL}/blob/main/LICENSE"));
+                        }
+                        if ui.button("Third party notices").clicked() {
+                            open_url(&ctx, &format!("{REPO_URL}/blob/main/THIRD_PARTY_NOTICES.md"));
+                        }
+                    });
                 });
-                ui.separator();
-                egui::Grid::new("about_grid").num_columns(2).show(ui, |ui| {
-                    ui.label("Packet driver");
-                    ui.label(format!("WinDivert {WINDIVERT_VERSION}"));
-                    ui.end_row();
-                    ui.label("UI toolkit");
-                    ui.label("egui / eframe");
-                    ui.end_row();
-                    ui.label("License");
-                    ui.label(env!("CARGO_PKG_LICENSE"));
-                    ui.end_row();
-                    ui.label("Data folder");
-                    ui.label(
-                        egui::RichText::new(rules::config_dir().display().to_string())
-                            .weak()
-                            .small(),
-                    );
-                    ui.end_row();
+        });
+    }
+
+    fn draw_more_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(6.0);
+                    ui.heading("More");
+                    ui.weak("Import themes, inspect configuration and log files, or quit Throttle.");
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    if more_action_row(
+                        ui,
+                        "Import theme",
+                        "Load a colour theme JSON file and apply it immediately.",
+                        "Import theme\u{2026}",
+                        None,
+                    ) {
+                        self.import_theme(&ctx);
+                    }
+
+                    let rules_path = rules::rules_path().display().to_string();
+                    if more_action_row(ui, "Rules file", &rules_path, "Open rules file", None) {
+                        open_path(&rules::rules_path());
+                    }
+
+                    let log_file = rules::config_dir().join("throttle.log");
+                    let log_path = log_file.display().to_string();
+                    if more_action_row(ui, "Log file", &log_path, "Open log file", None) {
+                        open_path(&log_file);
+                    }
+
+                    let data_dir = rules::config_dir().display().to_string();
+                    if more_action_row(ui, "Data folder", &data_dir, "Open data folder", None) {
+                        open_path(&rules::config_dir());
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    if more_action_row(
+                        ui,
+                        "Exit Throttle",
+                        "Stop the packet driver and quit completely, even if Close to tray is enabled.",
+                        "Exit",
+                        Some(self.accents.block),
+                    ) {
+                        self.exit(&ctx);
+                    }
                 });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.hyperlink_to("GitHub", REPO_URL);
-                    ui.hyperlink_to("Releases", format!("{REPO_URL}/releases"));
-                    ui.hyperlink_to("Report issue", format!("{REPO_URL}/issues"));
-                });
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new("Copyright \u{a9} 2026 Francesco Gruosso")
-                        .weak()
-                        .small(),
-                );
-            });
-        self.about_open = open;
+        });
     }
 
     /// Monospace `text` when the Customise window asks for monospace numbers.
@@ -1386,8 +1794,8 @@ impl ThrottleApp {
 
         egui::Panel::right("detail_panel")
             .resizable(true)
-            .default_size(self.settings.panels.detail_width.unwrap_or(300.0))
-            .min_size(220.0)
+            .default_size(self.settings.panels.detail_width.unwrap_or(DETAIL_PANEL_WIDTH))
+            .min_size(260.0)
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 let Some(stats) = stats else {
@@ -1401,87 +1809,146 @@ impl ThrottleApp {
                     });
                     return;
                 };
-                let key = stats.exe_path.clone();
-                self.draw_detail_header(ui, &stats);
-                ui.separator();
-
-                egui::Grid::new("detail_grid")
-                    .num_columns(2)
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.label("PID");
-                        ui.label(stats.pid.to_string());
-                        ui.end_row();
-                        ui.label("Flows");
-                        ui.label(stats.flow_count.to_string());
-                        ui.end_row();
-                        ui.label("Download");
-                        ui.label(
-                            egui::RichText::new(humanize_rate(stats.down_rate))
-                                .color(self.accents.down),
-                        );
-                        ui.end_row();
-                        ui.label("Upload");
-                        ui.label(
-                            egui::RichText::new(humanize_rate(stats.up_rate))
-                                .color(self.accents.up),
-                        );
-                        ui.end_row();
-                        ui.label("Total down");
-                        ui.label(humanize_bytes(stats.down_total));
-                        ui.end_row();
-                        ui.label("Total up");
-                        ui.label(humanize_bytes(stats.up_total));
-                        ui.end_row();
-                        ui.label("Rule");
-                        ui.label(rule_summary(snap.rules.get(&key)));
-                        ui.end_row();
+                        let key = stats.exe_path.clone();
+                        let shapable = is_shapable(&key);
+                        let existing_rule = snap.rules.get(&key).cloned();
+                        self.draw_detail_header(ui, &stats);
+                        ui.separator();
+
+                        egui::Grid::new("detail_grid")
+                            .num_columns(2)
+                            .show(ui, |ui| {
+                                ui.label("PID");
+                                ui.label(stats.pid.to_string());
+                                ui.end_row();
+                                ui.label("Flows");
+                                ui.label(stats.flow_count.to_string());
+                                ui.end_row();
+                                ui.label("Download");
+                                ui.label(
+                                    egui::RichText::new(humanize_rate(stats.down_rate))
+                                        .color(self.accents.down),
+                                );
+                                ui.end_row();
+                                ui.label("Upload");
+                                ui.label(
+                                    egui::RichText::new(humanize_rate(stats.up_rate))
+                                        .color(self.accents.up),
+                                );
+                                ui.end_row();
+                                ui.label("Total down");
+                                ui.label(humanize_bytes(stats.down_total));
+                                ui.end_row();
+                                ui.label("Total up");
+                                ui.label(humanize_bytes(stats.up_total));
+                                ui.end_row();
+                                ui.label("Rule");
+                                ui.label(rule_summary(existing_rule.as_ref()));
+                                ui.end_row();
+                            });
+
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label("History (per second)");
+                            // Truncated: a side panel grows to fit its content, and
+                            // the hint must not widen it whenever the plot is hovered.
+                            if let Some(text) = self.detail_plot_hint.text() {
+                                ui.add(egui::Label::new(egui::RichText::new(text).weak()).truncate());
+                            }
+                        });
+
+                        let down: Vec<f64> = stats.down_history.iter().map(|&v| v as f64).collect();
+                        let up: Vec<f64> = stats.up_history.iter().map(|&v| v as f64).collect();
+                        let plot = plot::rate_plot("detail_plot")
+                            .height(96.0)
+                            .show(ui, |pui| {
+                                let view = &self.settings.view;
+                                pui.line(plot::plot_line(view, "Down", &down, self.accents.down));
+                                pui.line(plot::plot_line(view, "Up", &up, self.accents.up));
+                                plot::plot_navigation(pui);
+                                pui.auto_bounds()
+                            });
+                        self.detail_plot_hint = PlotHint::from(&plot);
+                        self.plot_context_menu(&plot.response, "detail_plot");
+
+                        ui.add_space(6.0);
+                        ui.columns(2, |columns| {
+                            let down_width = columns[0].available_width();
+                            let down_resp = detail_action_button(
+                                &mut columns[0],
+                                down_width,
+                                "Set download limit",
+                                ActionButtonIcon::Download,
+                                self.accents.down,
+                                shapable,
+                            );
+                            if shapable && down_resp.clicked() {
+                                self.open_limit_modal(&key, &stats.name, Direction::Down);
+                            } else if !shapable {
+                                down_resp.on_hover_text("Unattributed traffic cannot be limited");
+                            }
+
+                            let up_width = columns[1].available_width();
+                            let up_resp = detail_action_button(
+                                &mut columns[1],
+                                up_width,
+                                "Set upload limit",
+                                ActionButtonIcon::Upload,
+                                self.accents.up,
+                                shapable,
+                            );
+                            if shapable && up_resp.clicked() {
+                                self.open_limit_modal(&key, &stats.name, Direction::Up);
+                            } else if !shapable {
+                                up_resp.on_hover_text("Unattributed traffic cannot be limited");
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        let has_rule = shapable && existing_rule.is_some();
+                        let is_disabled = existing_rule.as_ref().is_some_and(|r| r.disabled);
+                        let warn_color = ui.visuals().warn_fg_color;
+                        ui.columns(2, |columns| {
+                            let toggle_width = columns[0].available_width();
+                            let (toggle_label, toggle_icon, toggle_accent) = if is_disabled {
+                                ("Enable rule", ActionButtonIcon::EnableRule, self.accents.down)
+                            } else {
+                                ("Disable rule", ActionButtonIcon::DisableRule, warn_color)
+                            };
+                            let toggle_resp = detail_action_button(
+                                &mut columns[0],
+                                toggle_width,
+                                toggle_label,
+                                toggle_icon,
+                                toggle_accent,
+                                has_rule,
+                            );
+                            if has_rule && toggle_resp.clicked() {
+                                self.set_rule_disabled(&key, !is_disabled);
+                            } else if !has_rule {
+                                toggle_resp.on_hover_text("No rule configured for this process");
+                            }
+
+                            let remove_width = columns[1].available_width();
+                            let remove_resp = detail_action_button(
+                                &mut columns[1],
+                                remove_width,
+                                "Remove rule",
+                                ActionButtonIcon::RemoveRule,
+                                self.accents.block,
+                                has_rule,
+                            );
+                            if has_rule && remove_resp.clicked() {
+                                let _ = self.cmd_tx.send(Command::RemoveRule(key.clone()));
+                                self.last_snapshot.rules.remove(&key);
+                            } else if !has_rule {
+                                remove_resp.on_hover_text("No rule configured for this process");
+                            }
+                        });
                     });
-
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("History (per second)");
-                    // Truncated: a side panel grows to fit its content, and
-                    // the hint must not widen it whenever the plot is hovered.
-                    if let Some(text) = self.detail_plot_hint.text() {
-                        ui.add(egui::Label::new(egui::RichText::new(text).weak()).truncate());
-                    }
-                });
-
-                let down: Vec<f64> = stats.down_history.iter().map(|&v| v as f64).collect();
-                let up: Vec<f64> = stats.up_history.iter().map(|&v| v as f64).collect();
-                let plot = plot::rate_plot("detail_plot")
-                    .height(160.0)
-                    .show(ui, |pui| {
-                        let view = &self.settings.view;
-                        pui.line(plot::plot_line(view, "Down", &down, self.accents.down));
-                        pui.line(plot::plot_line(view, "Up", &up, self.accents.up));
-                        plot::plot_navigation(pui);
-                        pui.auto_bounds()
-                    });
-                self.detail_plot_hint = PlotHint::from(&plot);
-                self.plot_context_menu(&plot.response, "detail_plot");
-
-                ui.add_space(10.0);
-                ui.columns(2, |columns| {
-                    if columns[0]
-                        .add_sized(
-                            [columns[0].available_width(), 36.0],
-                            egui::Button::new("↓  Set download limit"),
-                        )
-                        .clicked()
-                    {
-                        self.open_limit_modal(&key, &stats.name, Direction::Down);
-                    }
-                    if columns[1]
-                        .add_sized(
-                            [columns[1].available_width(), 36.0],
-                            egui::Button::new("↑  Set upload limit"),
-                        )
-                        .clicked()
-                    {
-                        self.open_limit_modal(&key, &stats.name, Direction::Up);
-                    }
-                });
             });
     }
 
@@ -1601,12 +2068,25 @@ impl ThrottleApp {
             if sort_desc { ord.reverse() } else { ord }
         });
 
+        let body_hovered = self
+            .table_body_rect
+            .is_some_and(|r| ctx.rect_contains_pointer(ui.layer_id(), r));
+        let is_frozen = self.freeze_sort || self.table_interacting || body_hovered;
+        if is_frozen && !self.last_row_order.is_empty() {
+            apply_frozen_order(&mut rows, &self.last_row_order);
+        }
+        self.last_row_order = rows.iter().map(|(k, _)| k.clone()).collect();
+
         let row_height = self.settings.appearance.density.row_height();
 
         egui::CentralPanel::default().show(ui, |ui| {
             if self.settings.view.show_filter {
-                self.draw_filter_row(ui, rows.len(), total);
+                self.draw_filter_row(ui, rows.len(), total, is_frozen);
             }
+
+            let mut body_area = ui.available_rect_before_wrap();
+            body_area.min.y = (body_area.min.y + row_height).min(body_area.max.y);
+            self.table_body_rect = Some(body_area);
 
             // Saved widths are only usable as a full set: with any column
             // left to auto size, the table's sizing pass resizes every column
@@ -1621,16 +2101,31 @@ impl ThrottleApp {
                 .sense(egui::Sense::CLICK | egui::Sense::HOVER)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
             for (i, column) in columns.iter().enumerate() {
-                table = table.column(match column {
-                    // The last column fills the table, so it stays remainder.
-                    _ if restore && i == last => egui_extras::Column::remainder(),
-                    TableColumn::Name if restore => {
-                        egui_extras::Column::initial(saved[column.id()]).at_least(200.)
+                table = table.column(if i == last {
+                    // The last visible column fills the remaining table width.
+                    egui_extras::Column::remainder().at_least(68.)
+                } else if restore {
+                    match column {
+                        TableColumn::Name => {
+                            egui_extras::Column::initial(saved[column.id()]).at_least(110.)
+                        }
+                        TableColumn::Flows => {
+                            egui_extras::Column::initial(saved[column.id()]).at_least(42.)
+                        }
+                        _ => egui_extras::Column::initial(saved[column.id()]).at_least(60.),
                     }
-                    _ if restore => egui_extras::Column::initial(saved[column.id()]),
-                    TableColumn::Name => egui_extras::Column::remainder().at_least(200.),
-                    TableColumn::Rule => egui_extras::Column::remainder(),
-                    _ => egui_extras::Column::auto(), // Numeric
+                } else {
+                    match column {
+                        TableColumn::Name => egui_extras::Column::initial(160.).at_least(110.),
+                        TableColumn::Flows => egui_extras::Column::initial(48.).at_least(42.),
+                        TableColumn::Down | TableColumn::Up => {
+                            egui_extras::Column::initial(78.).at_least(68.)
+                        }
+                        TableColumn::DownTotal | TableColumn::UpTotal => {
+                            egui_extras::Column::initial(78.).at_least(68.)
+                        }
+                        TableColumn::Rule => egui_extras::Column::remainder().at_least(68.),
+                    }
                 });
             }
             // Column widths as laid out this frame, from the header cells. The
@@ -1638,6 +2133,8 @@ impl ThrottleApp {
             // where the widths are provisional, so the cells report that too.
             let mut widths: Vec<f32> = Vec::with_capacity(columns.len());
             let mut sizing_pass = false;
+            let mut any_row_hovered = false;
+            let mut any_menu_open = false;
             table
                 .header(row_height, |mut row| {
                     for &column in &columns {
@@ -1664,12 +2161,14 @@ impl ThrottleApp {
                         let (key, stats) = rows.get(row.index()).expect("row index in bounds");
 
                         let resp = self.draw_table_row(row, key, stats, snap, &columns);
+                        any_row_hovered |= resp.hovered();
                         if resp.clicked() || resp.secondary_clicked() {
                             self.selected = Some(key.clone());
                         }
-                        self.row_context_menu(&resp, key, &stats.name);
+                        any_menu_open |= self.row_context_menu(&resp, key, &stats.name);
                     });
                 });
+            self.table_interacting = any_row_hovered || any_menu_open;
             // Not during a sizing pass nor while a drag may be under way.
             if !sizing_pass && !ui.input(|i| i.pointer.any_down()) {
                 self.remember_widths(&columns, &widths);
@@ -1679,7 +2178,7 @@ impl ThrottleApp {
 
     /// The filter box above the table, with the match count and a clear
     /// button once something is typed. Ctrl+F focuses it, Escape clears it.
-    fn draw_filter_row(&mut self, ui: &mut egui::Ui, shown: usize, total: usize) {
+    fn draw_filter_row(&mut self, ui: &mut egui::Ui, shown: usize, total: usize, is_frozen: bool) {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             // The text edit drops focus and swallows Escape itself, so the
@@ -1689,20 +2188,25 @@ impl ThrottleApp {
                 ui.memory(|m| m.has_focus(id)) && ui.input(|i| i.key_pressed(egui::Key::Escape));
             if escape {
                 self.filter.clear();
+                self.last_row_order.clear();
             }
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
                     .id(id)
                     .hint_text("Filter processes (Ctrl+F)")
                     .margin(egui::Margin::symmetric(8, 5))
-                    .desired_width(220.0),
+                    .desired_width(200.0),
             );
+            if response.changed() {
+                self.last_row_order.clear();
+            }
             if self.focus_filter {
                 self.focus_filter = false;
                 response.request_focus();
             }
             if !self.filter.is_empty() && ui.small_button("Clear").clicked() {
                 self.filter.clear();
+                self.last_row_order.clear();
             }
             // Framed in every state: an unframed idle chip grows by its
             // stroke on hover and shifts the row by a pixel.
@@ -1713,7 +2217,25 @@ impl ThrottleApp {
                 .clicked()
             {
                 self.settings.table.active_only = !active;
+                self.last_row_order.clear();
                 self.save_settings();
+            }
+            let freeze_resp = ui
+                .add(
+                    egui::Button::selectable(self.freeze_sort, "Freeze order")
+                        .frame_when_inactive(true),
+                )
+                .on_hover_text(
+                    "Pin row order so fluctuating speeds don't move rows while clicking (also pauses automatically while hovering over the table)",
+                );
+            if freeze_resp.clicked() {
+                self.freeze_sort = !self.freeze_sort;
+                if !self.freeze_sort {
+                    self.last_row_order.clear();
+                }
+            }
+            if is_frozen && !self.freeze_sort {
+                ui.weak("Order paused");
             }
             if shown != total {
                 ui.weak(format!("{shown} of {total}"));
@@ -1838,8 +2360,10 @@ impl ThrottleApp {
         row.response()
     }
 
-    fn row_context_menu(&mut self, resp: &egui::Response, key: &str, name: &str) {
+    fn row_context_menu(&mut self, resp: &egui::Response, key: &str, name: &str) -> bool {
+        let mut is_open = false;
         resp.context_menu(|ui| {
+            is_open = true;
             ui.spacing_mut().button_padding.x += 6.0;
             // The "Unknown" row is not a process but the traffic we failed to
             // attribute, so it gets no rule actions.
@@ -1922,6 +2446,7 @@ impl ThrottleApp {
                 ui.close();
             }
         });
+        is_open
     }
 
     /// Open the dialog for `key`, filled in from the watch already running
@@ -2357,10 +2882,15 @@ impl eframe::App for ThrottleApp {
             self.fire_finish_watch(ctx);
         }
 
-        // The window exists by the first frame; only a non default level is
-        // sent, so the stock window is left alone.
+        // The window exists by the first frame; enforce the target inner size
+        // so stale eframe-persisted window geometry cannot shrink or stretch it,
+        // and apply AlwaysOnTop if enabled.
         if self.first_frame {
             self.first_frame = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                WINDOW_WIDTH,
+                WINDOW_HEIGHT,
+            )));
             if self.settings.view.always_on_top {
                 self.send_window_level(ctx);
             }
@@ -2469,6 +2999,7 @@ impl eframe::App for ThrottleApp {
         if self.settings.view.show_filter
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
         {
+            self.active_tab = NavTab::Processes;
             self.focus_filter = true;
         }
 
@@ -2476,14 +3007,21 @@ impl eframe::App for ThrottleApp {
         self.draw_menu_bar(ui);
         self.draw_update_banner(ui);
         self.draw_finish_banner(ui);
-        self.draw_detail_panel(ui, &snap);
-        self.draw_table(ui, &snap);
+        match self.active_tab {
+            NavTab::Processes => {
+                self.draw_detail_panel(ui, &snap);
+                self.draw_table(ui, &snap);
+                self.remember_panels(&ctx);
+            }
+            NavTab::Themes => self.draw_themes_page(ui),
+            NavTab::View => self.draw_view_page(ui),
+            NavTab::About => self.draw_about_page(ui),
+            NavTab::More => self.draw_more_page(ui),
+            NavTab::Settings => self.draw_settings_page(ui),
+        }
         self.draw_limit_modal(&ctx);
         self.draw_finish_modal(&ctx);
-        self.draw_about(&ctx);
-        self.draw_customise_window(&ctx);
         self.draw_import_error(&ctx);
-        self.remember_panels(&ctx);
     }
 }
 
@@ -2491,6 +3029,68 @@ impl Drop for ThrottleApp {
     fn drop(&mut self) {
         self.send_shutdown();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Layout & sorting helpers
+// ---------------------------------------------------------------------------
+
+/// Render a full-width action row for the More page with wrapped text on the
+/// left and a fixed-width button on the right so labels never collapse vertically.
+fn more_action_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    button_label: &str,
+    button_color: Option<egui::Color32>,
+) -> bool {
+    let mut clicked = false;
+    let button_width = 140.0;
+    ui.horizontal(|ui| {
+        let text_width = (ui.available_width() - button_width - 16.0).max(160.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(text_width, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(text_width);
+                ui.label(egui::RichText::new(title).strong());
+                ui.add(egui::Label::new(egui::RichText::new(subtitle).weak()).wrap());
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let text = match button_color {
+                Some(c) => egui::RichText::new(button_label).color(c),
+                None => egui::RichText::new(button_label),
+            };
+            clicked = ui
+                .add_sized([button_width, 30.0], egui::Button::new(text))
+                .clicked();
+        });
+    });
+    ui.add_space(6.0);
+    clicked
+}
+
+/// Keep rows matching `order` pinned in their previous positions while placing
+/// any newly appeared rows at the end in their existing sorted order.
+fn apply_frozen_order(rows: &mut Vec<(String, ProcessStats)>, order: &[String]) {
+    let pos: HashMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.as_str(), i))
+        .collect();
+    let mut known: Vec<(usize, (String, ProcessStats))> = Vec::with_capacity(rows.len());
+    let mut newcomers: Vec<(String, ProcessStats)> = Vec::new();
+    for entry in rows.drain(..) {
+        if let Some(&idx) = pos.get(entry.0.as_str()) {
+            known.push((idx, entry));
+        } else {
+            newcomers.push(entry);
+        }
+    }
+    known.sort_by_key(|(idx, _)| *idx);
+    rows.extend(known.into_iter().map(|(_, entry)| entry));
+    rows.extend(newcomers);
 }
 
 // ---------------------------------------------------------------------------
@@ -2837,5 +3437,34 @@ mod tests {
             assert_ne!(id, p.id);
             assert!(theme::find(&id, &[]).is_none());
         }
+    }
+
+    #[test]
+    fn frozen_order_keeps_existing_rows_pinned_and_appends_newcomers() {
+        let make = |name: &str, down: u64| {
+            (
+                name.to_string(),
+                ProcessStats {
+                    name: name.to_string(),
+                    exe_path: name.to_string(),
+                    down_rate: down,
+                    ..ProcessStats::default()
+                },
+            )
+        };
+        // Previous display order had steam above brave.
+        let previous = vec!["steam.exe".to_string(), "brave.exe".to_string()];
+        // Next frame brave surged ahead of steam, plus discord appeared.
+        let mut rows = vec![
+            make("brave.exe", 5_000_000),
+            make("steam.exe", 3_000_000),
+            make("discord.exe", 100_000),
+        ];
+        apply_frozen_order(&mut rows, &previous);
+        let keys: Vec<&str> = rows.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["steam.exe", "brave.exe", "discord.exe"]);
+        // Live rates remain updated in-place.
+        assert_eq!(rows[0].1.down_rate, 3_000_000);
+        assert_eq!(rows[1].1.down_rate, 5_000_000);
     }
 }

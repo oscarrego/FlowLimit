@@ -160,8 +160,9 @@ fn main() -> eframe::Result {
     };
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1240.0, 560.0])
-            .with_min_inner_size([1240.0, 560.0])
+            .with_inner_size([gui::WINDOW_WIDTH, gui::WINDOW_HEIGHT])
+            .with_min_inner_size([gui::WINDOW_WIDTH, gui::WINDOW_HEIGHT])
+            .with_max_inner_size([gui::WINDOW_WIDTH, gui::WINDOW_HEIGHT])
             .with_resizable(false)
             .with_maximize_button(false)
             .with_icon(app_icon)

@@ -148,7 +148,7 @@ impl Default for View {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            ui_settings_version: 1,
+            ui_settings_version: 3,
             minimize_to_tray: false,
             close_to_tray: false,
             start_minimized: false,
@@ -184,14 +184,30 @@ pub fn load() -> Settings {
             tracing::warn!("failed to parse {}: {e}; using defaults", path.display());
             Settings::default()
         });
+    if migrate(&mut settings)
+        && let Err(err) = save(&settings)
+    {
+        tracing::warn!("failed to save migrated settings: {err}");
+    }
+    settings
+}
+
+fn migrate(settings: &mut Settings) -> bool {
+    let mut migrated = false;
     if settings.ui_settings_version < 1 {
         settings.view.plot_fill = true;
         settings.ui_settings_version = 1;
-        if let Err(err) = save(&settings) {
-            tracing::warn!("failed to save migrated settings: {err}");
-        }
+        migrated = true;
     }
-    settings
+    if settings.ui_settings_version < 3 {
+        // Reset legacy table column widths and detail panel width so the
+        // compacted Process/Flows columns and narrower window layout apply cleanly.
+        settings.table.widths.clear();
+        settings.panels.detail_width = None;
+        settings.ui_settings_version = 3;
+        migrated = true;
+    }
+    migrated
 }
 
 fn legacy_settings_version() -> u8 {
@@ -333,5 +349,26 @@ mod tests {
         assert_eq!(back.table.sort, SortColumn::Down);
         assert_eq!(back.theme, "nord");
         assert!(back.table.descending);
+    }
+
+    #[test]
+    fn v3_migration_resets_legacy_column_and_detail_widths() {
+        let mut s = Settings {
+            ui_settings_version: 2,
+            panels: Panels {
+                plot_height: Some(120.0),
+                detail_width: Some(320.0),
+            },
+            ..Settings::default()
+        };
+        s.table.widths.insert("name".to_string(), 280.0);
+        s.table.widths.insert("flows".to_string(), 110.0);
+
+        assert!(migrate(&mut s));
+        assert_eq!(s.ui_settings_version, 3);
+        assert!(s.table.widths.is_empty());
+        assert_eq!(s.panels.detail_width, None);
+        assert_eq!(s.panels.plot_height, Some(120.0));
+        assert!(!migrate(&mut s));
     }
 }

@@ -16,27 +16,56 @@ if not exist "%STAGE%" mkdir "%STAGE%"
 
 echo Building Throttle %THROTTLE_VERSION%...
 cargo build --release --bin throttle
-if errorlevel 1 exit /b %errorlevel%
+if errorlevel 1 (
+  set "ERR=%errorlevel%"
+  echo.
+  echo Build failed with exit code %ERR%.
+  echo Press any key to close, or this window will close automatically in 50 seconds.
+  timeout /t 50
+  exit /b %ERR%
+)
 
-copy /y target\release\throttle.exe "%STAGE%\throttle.exe" >nul || exit /b 1
-copy /y vendor\WinDivert-2.2.2-A\x64\WinDivert.dll "%STAGE%\WinDivert.dll" >nul || exit /b 1
-copy /y vendor\WinDivert-2.2.2-A\x64\WinDivert64.sys "%STAGE%\WinDivert64.sys" >nul || exit /b 1
-copy /y vendor\WinDivert-2.2.2-A\LICENSE "%STAGE%\WinDivert-LICENSE.txt" >nul || exit /b 1
+copy /y target\release\throttle.exe "%STAGE%\throttle.exe" >nul || goto :copy_fail
+copy /y vendor\WinDivert-2.2.2-A\x64\WinDivert.dll "%STAGE%\WinDivert.dll" >nul || goto :copy_fail
+copy /y vendor\WinDivert-2.2.2-A\x64\WinDivert64.sys "%STAGE%\WinDivert64.sys" >nul || goto :copy_fail
+copy /y vendor\WinDivert-2.2.2-A\LICENSE "%STAGE%\WinDivert-LICENSE.txt" >nul || goto :copy_fail
+goto :copy_ok
+
+:copy_fail
+echo.
+echo Failed to copy release files to "%STAGE%".
+echo Press any key to close, or this window will close automatically in 50 seconds.
+timeout /t 50
+exit /b 1
+
+:copy_ok
 set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
 if not exist "%ISCC%" set "ISCC=%ProgramFiles%\Inno Setup 6\ISCC.exe"
 if not exist "%ISCC%" (
-  echo Install Inno Setup 6 to create the setup installer.
-  echo The release files are staged in "%STAGE%".
-  exit /b 2
+  echo.
+  echo Build is successful!
+  echo Release files staged in: %CD%\%STAGE%
+  echo (Inno Setup 6 not found, skipping Setup installer.)
+  echo.
+  echo Press any key to continue, or this window will close automatically in 50 seconds.
+  timeout /t 50
+  exit /b 0
 )
 
 "%ISCC%" installer.iss
-if errorlevel 1 exit /b %errorlevel%
+if errorlevel 1 (
+  set "ERR=%errorlevel%"
+  echo.
+  echo Installer build failed with exit code %ERR%.
+  echo Press any key to close, or this window will close automatically in 50 seconds.
+  timeout /t 50
+  exit /b %ERR%
+)
 echo.
-echo App built successfully.
+echo Build is successful!
 echo Build output: %CD%\%OUT%
 echo Setup: %CD%\%OUT%\Throttle-Setup.exe
 echo.
-echo Press any key to close this window, or wait 50 seconds.
-timeout /t 50 >nul
+echo Press any key to continue, or this window will close automatically in 50 seconds.
+timeout /t 50
 exit /b 0
