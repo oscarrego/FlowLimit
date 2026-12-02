@@ -29,7 +29,7 @@ const LINE_WIDTH_CHOICES: [(f32, &str); 3] = [(1.0, "1"), (2.0, "2"), (3.0, "3")
 
 /// Project links used by the Help menu and the About dialog.
 const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_VERSION: &str = "1.0";
 /// Version of the bundled WinDivert driver (see `vendor/`).
 const WINDIVERT_VERSION: &str = "2.2.2";
 
@@ -1058,8 +1058,6 @@ impl ThrottleApp {
                     {
                         self.active_tab = NavTab::Settings;
                     }
-                    ui.add_space(6.0);
-                    ui.weak(format!("Version {APP_VERSION}"));
                 });
             });
     }
@@ -3022,6 +3020,21 @@ impl eframe::App for ThrottleApp {
         self.draw_limit_modal(&ctx);
         self.draw_finish_modal(&ctx);
         self.draw_import_error(&ctx);
+
+        let content_rect = ctx.content_rect();
+        let faint = ui.visuals().weak_text_color().gamma_multiply(0.45);
+        let font_id = egui::TextStyle::Small.resolve(ui.style());
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("version_watermark"),
+        ))
+        .text(
+            egui::pos2(content_rect.right() - 10.0, content_rect.bottom() - 6.0),
+            egui::Align2::RIGHT_BOTTOM,
+            format!("Version {APP_VERSION}"),
+            font_id,
+            faint,
+        );
     }
 }
 
