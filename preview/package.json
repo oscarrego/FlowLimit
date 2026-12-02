@@ -1,0 +1,8 @@
+{
+  "name": "throttle-ui-preview",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": { "dev": "vite" },
+  "devDependencies": { "vite": "^6.1.0" }
+}
