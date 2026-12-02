@@ -2,11 +2,11 @@
 setlocal
 cd /d "%~dp0"
 
-for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd_HH-mm-ss"') do set "STAMP=%%i"
+for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd_HH-mm-ss-fff"') do set "STAMP=%%i"
 set "OUT=outputs\%STAMP%"
 set "STAGE=%OUT%\app"
 set "THROTTLE_STAGE=%CD%\%STAGE%"
-for /f "tokens=2 delims==" %%v in ('findstr /b "version =" Cargo.toml') do set "THROTTLE_VERSION=%%~v"
+for /f "tokens=3" %%v in ('findstr /b "version =" Cargo.toml') do set "THROTTLE_VERSION=%%~v"
 
 if not defined THROTTLE_VERSION (
   echo Could not read the app version from Cargo.toml.
