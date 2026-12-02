@@ -13,14 +13,10 @@ document.querySelector('#app').innerHTML = `
   <main class="window">
     <header class="titlebar">
       <div class="brand"><span class="app-icon">↕</span><span>Throttle</span></div>
-      <div class="window-actions"><button aria-label="Minimize">−</button><button aria-label="Close">×</button></div>
+      <div class="window-actions"><button aria-label="Minimize">_</button><button aria-label="Close">×</button></div>
     </header>
-    <nav class="menubar"><span>File</span><span>Settings</span><span>Themes</span><span>View</span><span>Help</span><span class="version">LIVE MONITOR</span></nav>
-    <section class="summary">
-      <div><span class="eyebrow">DOWNLOAD</span><strong class="down">4.10 <small>MB/s</small></strong></div>
-      <div><span class="eyebrow">UPLOAD</span><strong class="up">278 <small>KB/s</small></strong></div>
-      <div class="summary-right"><span class="live-dot"></span> 6 processes</div>
-    </section>
+    <nav class="menubar"><span>File</span><span>Settings</span><span>Themes</span><span>View</span><span>Help</span></nav>
+    <section class="summary"><span class="product">Throttle</span><span class="down">Down 4.10 MB/s</span><span class="up">Up 278 KB/s</span><span class="process-count">6 processes</span></section>
     <section class="chart" aria-label="Network activity chart">
       <div class="chart-labels"><span>5 MB/s</span><span>3 MB/s</span><span>1 MB/s</span><span>0</span></div>
       <svg viewBox="0 0 900 145" preserveAspectRatio="none" role="img" aria-label="Download and upload rates over time">
@@ -30,9 +26,9 @@ document.querySelector('#app').innerHTML = `
         <path class="line up-line" d="M0 132 C90 132 130 122 210 127 S340 133 410 124 S550 129 630 121 S800 130 900 119"/>
       </svg>
     </section>
-    <section class="toolbar"><label class="search"><span>⌕</span><input placeholder="Filter processes" /></label><button class="filter active">Active</button><span class="hint">Right-click a process to set a limit</span></section>
+    <section class="toolbar"><label class="search"><input placeholder="Filter processes (Ctrl+F)" /></label><button class="filter active">Active</button><span class="hint">Right-click a process to set a limit</span></section>
     <section class="table-wrap"><table><thead><tr><th>PROCESS</th><th>FLOWS</th><th>DOWNLOAD</th><th>UPLOAD</th><th>TOTAL DOWN</th><th>RULE</th></tr></thead><tbody>${processes.map(([icon, name, flows, down, up, total, rule]) => `<tr><td><span class="process-icon">${icon}</span>${name}</td><td>${flows}</td><td class="down">${down}</td><td class="up">${up}</td><td>${total}</td><td>${rule === '—' ? '<span class="muted">—</span>' : `<span class="rule">${rule}</span>`}</td></tr>`).join('')}</tbody></table></section>
-    <footer><span><i class="live-dot"></i> Traffic shaping active</span><span>Updated just now</span></footer>
+    <footer><span>Throttle network monitor</span><span>Updated just now</span></footer>
   </main>`;
 
 document.querySelector('.filter').addEventListener('click', (event) => event.currentTarget.classList.toggle('active'));
