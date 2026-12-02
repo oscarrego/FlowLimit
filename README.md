@@ -1,8 +1,8 @@
 # Throttle
-[![release](https://img.shields.io/github/v/release/FrancescoCoding/Throttle)](https://github.com/FrancescoCoding/Throttle/releases)
+[![release](https://img.shields.io/github/v/release/oscarrego/FlowLimit)](https://github.com/oscarrego/FlowLimit/releases)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)
 ![rust](https://img.shields.io/badge/built%20with-Rust-orange)
-![rust](https://img.shields.io/github/downloads/FrancescoCoding/Throttle/total)
+![rust](https://img.shields.io/github/downloads/oscarrego/FlowLimit/total)
 [![buy me a coffee](https://img.shields.io/badge/buy%20me%20a%20coffee-ffdd00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/franwbu)
 
 
@@ -60,7 +60,7 @@ https://github.com/user-attachments/assets/9413bec4-a48a-41c2-9e75-7e6207d80d4f
 ## Download
 
 Prebuilt Windows binaries are available on the
-[Releases page](https://github.com/FrancescoCoding/Throttle/releases).
+[Releases page](https://github.com/oscarrego/FlowLimit/releases).
 Grab the latest `Throttle-vX.Y.Z-windows-x64.zip`, extract it anywhere, and run
 `throttle.exe`. The WinDivert driver files are included in the zip, so no extra
 setup is needed. Windows will show a UAC prompt because the app needs
@@ -89,6 +89,12 @@ The filter box and the Active chip narrow the table to what matters:
 
 You need a recent stable Rust toolchain (2024 edition) and the WinDivert files
 vendored in this repo under `vendor/WinDivert-2.2.2-A/x64`.
+
+For a browser preview of the native window layout, run `start.bat`. To build a
+release and create a timestamped setup installer under `outputs`, run
+`build.bat`; Rust and Inno Setup 6 are required. The installer bundles
+`WinDivert.dll` and `WinDivert64.sys`, registers a Windows uninstaller, and
+creates the application shortcuts.
 
 ```powershell
 # From the repository root:

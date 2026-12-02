@@ -588,7 +588,10 @@ impl ThrottleApp {
     }
 
     fn send_rule(&mut self, rule: Rule) {
-        let _ = self.cmd_tx.send(Command::SetRule(rule));
+        let _ = self.cmd_tx.send(Command::SetRule(rule.clone()));
+        self.last_snapshot
+            .rules
+            .insert(rule.exe_path.to_lowercase(), rule);
     }
 
     /// Block or unblock; either switches a disabled rule back on, since the
@@ -1742,6 +1745,7 @@ impl ThrottleApp {
             }
             if ui.button("Remove rule").clicked() {
                 let _ = self.cmd_tx.send(Command::RemoveRule(key.to_string()));
+                self.last_snapshot.rules.remove(key);
                 ui.close();
             }
         });
@@ -2234,17 +2238,23 @@ impl eframe::App for ThrottleApp {
         }
         self.was_minimized = minimized;
 
-        // Window close: hide to the tray if asked to, else shut the backend down.
+        // A close must not silently disable configured limits. Keep the packet
+        // engine alive in the tray while at least one active rate rule exists.
         if ctx.input(|i| i.viewport().close_requested()) {
-            let active_limit = self.last_snapshot.rules.values().any(|rule| {
-                !rule.disabled && (rule.blocked || rule.down_limit.is_some() || rule.up_limit.is_some())
+            let has_active_limit = self.last_snapshot.rules.values().any(|rule| {
+                !rule.disabled
+                    && (rule.blocked || rule.down_limit.is_some() || rule.up_limit.is_some())
             });
-            if (self.settings.close_to_tray || active_limit)
-                && self.tray.is_some()
-                && !self.exiting
-            {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.hide_to_tray(ctx);
+            if (self.settings.close_to_tray || has_active_limit) && !self.exiting {
+                if self.tray.is_some() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.hide_to_tray(ctx);
+                } else if has_active_limit {
+                    // Keep enforcement alive if Explorer/tray creation failed.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                } else {
+                    self.send_shutdown();
+                }
             } else {
                 self.send_shutdown();
             }

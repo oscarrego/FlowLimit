@@ -62,6 +62,16 @@ fn main() -> eframe::Result {
     };
 
     setup_logging();
+    #[cfg(target_os = "windows")]
+    unsafe {
+        // Give Explorer a stable application identity so taskbar grouping and
+        // the embedded Throttle icon follow the app instead of throttle.exe.
+        if let Err(err) = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+            windows::core::w!("Throttle.App"),
+        ) {
+            tracing::warn!("could not set Windows app identity: {err}");
+        }
+    }
     update_check::cleanup_old_exe();
 
     // Panics in worker threads are otherwise invisible (no console): log them.
@@ -148,8 +158,8 @@ fn main() -> eframe::Result {
     };
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 680.0])
-            .with_min_inner_size([900.0, 600.0])
+            .with_inner_size([1000.0, 700.0])
+            .with_min_inner_size([920.0, 640.0])
             .with_resizable(false)
             .with_maximize_button(false)
             .with_icon(app_icon)

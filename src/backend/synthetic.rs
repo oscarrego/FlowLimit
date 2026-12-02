@@ -33,6 +33,7 @@ pub fn display_name(exe: &str) -> String {
     match exe {
         UNKNOWN_EXE => "Unknown".to_string(),
         SYSTEM_EXE => "System".to_string(),
+        other if file_name(other).eq_ignore_ascii_case("throttle.exe") => "Throttle".to_string(),
         other => file_name(other),
     }
 }
@@ -62,5 +63,6 @@ mod tests {
         assert_eq!(file_name("bare.exe"), "bare.exe");
         assert_eq!(display_name(UNKNOWN_EXE), "Unknown");
         assert_eq!(display_name(SYSTEM_EXE), "System");
+        assert_eq!(display_name("c:\\apps\\Throttle.exe"), "Throttle");
     }
 }

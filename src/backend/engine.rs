@@ -102,9 +102,10 @@ impl ShapedBucket {
     }
 }
 
-/// A byte-denominated token bucket. A small bounded allowance absorbs packet
-/// granularity without permitting the old full-second burst. It starts empty,
-/// so a newly applied rule takes effect immediately.
+/// A byte-denominated token bucket. A small queue smooths traffic while keeping
+/// the burst budget to roughly 10ms (with one MTU as the minimum for packet
+/// granularity). Starts empty so enabling a rule cannot release a one-second
+/// backlog immediately.
 #[derive(Debug)]
 pub struct TokenBucket {
     rate: u64,
@@ -152,14 +153,16 @@ impl TokenBucket {
 
     /// Try to spend `n` bytes' worth of tokens. Returns `true` if consumed.
     ///
-/// Packets larger than the small burst allowance expand it to one packet only
-/// after it has filled. This supports offloaded packets without allowing the
-/// previous full-second burst.
+    /// Packets larger than the burst budget are allowed only when the bucket
+    /// is full; this keeps jumbo/offload packets moving without permitting an
+    /// unmetered pass whenever the bucket happens to be full.
     pub fn try_take(&mut self, n: u64) -> bool {
         let n = n as f64;
-        if n > self.capacity && self.tokens >= self.capacity {
+        if n > self.capacity {
+            // Offload can produce packets larger than the normal burst. Let
+            // the bucket accumulate enough credit for one such packet; never
+            // pass it for free simply because the ordinary bucket is full.
             self.capacity = n;
-            self.tokens = n;
         }
         if self.tokens >= n {
             self.tokens -= n;
@@ -170,11 +173,8 @@ impl TokenBucket {
     }
 }
 
-/// Cap idle credit at roughly 20 ms of traffic, with a minimum MTU allowance,
-/// rather than the previous one second. Larger offloaded packets expand the
-/// allowance to one packet when it is full.
 fn burst_capacity(rate: u64) -> f64 {
-    (rate as f64 * 0.02).max(1500.0)
+    (rate as f64 * 0.01).max(1500.0)
 }
 
 /// Engine thread entry point: capture, classify, verdict, inject.
@@ -501,12 +501,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bucket_starts_empty_and_allows_only_small_burst() {
+    fn starts_empty_and_allows_only_earned_credit() {
         let t0 = Instant::now();
-        let mut b = TokenBucket::new_at(1_000_000, t0);
+        let mut b = TokenBucket::new_at(1000, t0);
         assert!(!b.try_take(1));
-        b.refill(t0 + Duration::from_millis(20));
-        assert!(b.try_take(20_000));
+        b.refill(t0 + Duration::from_secs(1));
+        assert!(b.try_take(1000));
+        // Now empty: even one byte fails.
         assert!(!b.try_take(1));
     }
 
@@ -514,8 +515,11 @@ mod tests {
     fn refill_is_proportional_to_elapsed_time() {
         let t0 = Instant::now();
         let mut b = TokenBucket::new_at(1000, t0);
-        // After 0.5s, 500 tokens are available.
-        b.refill(t0 + Duration::from_millis(500));
+        let t1 = t0 + Duration::from_secs(1);
+        b.refill(t1);
+        assert!(b.try_take(1000)); // drain
+        // After 0.5s, ~500 tokens are back.
+        b.refill(t1 + Duration::from_millis(500));
         assert!(b.try_take(500));
         assert!(!b.try_take(1));
     }
@@ -524,30 +528,32 @@ mod tests {
     fn refill_never_exceeds_capacity() {
         let t0 = Instant::now();
         let mut b = TokenBucket::new_at(1000, t0);
-        // Idle for 10s, but capacity caps the burst at 1000.
+        // Idle for 10s, but capacity caps the burst at 1500 bytes.
         b.refill(t0 + Duration::from_secs(10));
-        assert!(b.try_take(1000));
-        assert!(!b.try_take(1));
-    }
-
-    #[test]
-    fn oversized_packet_waits_for_full_packet_credit() {
-        let t0 = Instant::now();
-        let mut b = TokenBucket::new_at(500, t0);
-        b.refill(t0 + Duration::from_secs(2));
-        assert!(!b.try_take(1500));
-        b.refill(t0 + Duration::from_secs(3));
         assert!(b.try_take(1500));
         assert!(!b.try_take(1));
     }
 
     #[test]
+    fn oversized_packet_passes_only_when_full() {
+        let t0 = Instant::now();
+        let mut b = TokenBucket::new_at(100_000, t0); // normal capacity 1500
+        assert!(!b.try_take(15000));
+        // It must accrue credit for the complete packet before release.
+        b.refill(t0 + Duration::from_millis(150));
+        assert!(b.try_take(15000));
+        assert!(!b.try_take(15000));
+        b.refill(t0 + Duration::from_millis(300));
+        assert!(b.try_take(1500));
+    }
+
+    #[test]
     fn set_rate_clamps_tokens_to_new_capacity() {
         let t0 = Instant::now();
-        let mut b = TokenBucket::new_at(1000, t0);
+        let mut b = TokenBucket::new_at(200_000, t0);
         b.refill(t0 + Duration::from_secs(1));
-        b.set_rate(400); // capacity shrinks; tokens clamp to 400
-        assert!(b.try_take(400));
+        b.set_rate(100_000); // capacity shrinks; tokens clamp to 1500
+        assert!(b.try_take(1500));
         assert!(!b.try_take(1));
     }
 

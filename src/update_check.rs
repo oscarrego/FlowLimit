@@ -18,8 +18,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, bounded};
 
-const LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/FrancescoCoding/Throttle/releases/latest";
+const LATEST_RELEASE_API: &str = "https://api.github.com/repos/oscarrego/FlowLimit/releases/latest";
 const USER_AGENT: &str = concat!("Throttle/", env!("CARGO_PKG_VERSION"));
 
 /// A release newer than the running build.
