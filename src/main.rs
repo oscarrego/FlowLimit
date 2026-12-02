@@ -17,6 +17,7 @@ mod finish_watch;
 mod gui;
 mod icon;
 mod plot;
+mod process_visual;
 mod settings;
 mod single_instance;
 mod theme;
@@ -158,8 +159,8 @@ fn main() -> eframe::Result {
     };
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 700.0])
-            .with_min_inner_size([920.0, 640.0])
+            .with_inner_size([920.0, 620.0])
+            .with_min_inner_size([920.0, 620.0])
             .with_resizable(false)
             .with_maximize_button(false)
             .with_icon(app_icon)

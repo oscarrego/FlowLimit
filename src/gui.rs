@@ -4,6 +4,7 @@
 //! This file is built against the shared contract in `crate::types` and must
 //! not depend on any backend internals beyond the `snapshot_rx` receiver.
 
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::plot::{self, PlotHint};
@@ -22,18 +23,6 @@ use crate::types::{Command, ProcessStats, Rule, Snapshot};
 use crate::units::{GB, KB, MB, humanize_bytes, humanize_rate, settle};
 use crate::update_check::{self, UpdateInfo};
 use crate::{appearance, autostart, icon, single_instance, theme};
-
-/// How many total-rate samples we keep for the header graph by default; the
-/// View menu changes it through `View::history_secs`.
-const TOTAL_HISTORY_LEN: usize = 120;
-
-/// Header plot history choices in the View menu: `(seconds, label)`.
-const HISTORY_CHOICES: [(usize, &str); 4] = [
-    (60, "1 minute"),
-    (120, "2 minutes"),
-    (300, "5 minutes"),
-    (600, "10 minutes"),
-];
 
 /// Plot line width choices in the View menu: `(points, label)`.
 const LINE_WIDTH_CHOICES: [(f32, &str); 3] = [(1.0, "1"), (2.0, "2"), (3.0, "3")];
@@ -243,10 +232,9 @@ impl TableColumn {
     }
 }
 
-/// Plot options shared by the View menu and the plots' right click menus:
-/// filled area, line width and, for the header plot, its history length.
+/// Plot options shared by the View menu and the detail plot's right click menu.
 /// Returns whether anything changed.
-fn plot_options(ui: &mut egui::Ui, view: &mut View, header: bool) -> bool {
+fn plot_options(ui: &mut egui::Ui, view: &mut View) -> bool {
     let mut changed = ui.checkbox(&mut view.plot_fill, "Filled area").changed();
     ui.menu_button("Line width", |ui| {
         for (width, label) in LINE_WIDTH_CHOICES {
@@ -255,15 +243,6 @@ fn plot_options(ui: &mut egui::Ui, view: &mut View, header: bool) -> bool {
                 .changed();
         }
     });
-    if header {
-        ui.menu_button("Header plot history", |ui| {
-            for (secs, label) in HISTORY_CHOICES {
-                changed |= ui
-                    .radio_value(&mut view.history_secs, secs, label)
-                    .changed();
-            }
-        });
-    }
     changed
 }
 
@@ -317,9 +296,6 @@ pub struct ThrottleApp {
     cmd_tx: Sender<Command>,
 
     last_snapshot: Snapshot,
-    total_down_hist: Vec<f64>,
-    total_up_hist: Vec<f64>,
-
     selected: Option<String>,
     /// Text of the filter box above the table. Not persisted.
     filter: String,
@@ -347,10 +323,12 @@ pub struct ThrottleApp {
     import_error: Option<String>,
     /// No frame has run yet, so the window level is still to be applied.
     first_frame: bool,
-    /// Last frame's state of the header plot, for the hint in the totals line.
-    total_plot_hint: PlotHint,
     /// Last frame's state of the detail plot, for the hint by its heading.
     detail_plot_hint: PlotHint,
+    /// Small executable icons and friendly names loaded once from Windows.
+    process_icons: HashMap<String, egui::TextureHandle>,
+    process_names: HashMap<String, String>,
+    process_visual_attempted: HashSet<String>,
     /// `None` until the background check of the startup task reports back.
     autostart: Option<bool>,
     autostart_rx: Receiver<bool>,
@@ -412,8 +390,6 @@ impl ThrottleApp {
             snapshot_rx,
             cmd_tx,
             last_snapshot: Snapshot::default(),
-            total_down_hist: Vec::with_capacity(TOTAL_HISTORY_LEN),
-            total_up_hist: Vec::with_capacity(TOTAL_HISTORY_LEN),
             selected: None,
             filter: String::new(),
             focus_filter: false,
@@ -429,8 +405,10 @@ impl ThrottleApp {
             customise_open: false,
             import_error: None,
             first_frame: true,
-            total_plot_hint: PlotHint::default(),
             detail_plot_hint: PlotHint::default(),
+            process_icons: HashMap::new(),
+            process_names: HashMap::new(),
+            process_visual_attempted: HashSet::new(),
             autostart: None,
             autostart_rx: spawn_autostart_check(),
             autostart_error: None,
@@ -974,16 +952,13 @@ impl ThrottleApp {
             }
         });
         ui.menu_button("Plot", |ui| {
-            changed |= plot_options(ui, view, true);
+            changed |= plot_options(ui, view);
         });
         ui.separator();
         let on_top_changed = ui
             .checkbox(&mut view.always_on_top, "Always on top")
             .changed();
         changed |= on_top_changed;
-        changed |= ui
-            .checkbox(&mut view.compact, "Compact (hide header plot)")
-            .changed();
         changed |= ui.checkbox(&mut view.show_filter, "Filter box").changed();
         if on_top_changed {
             self.send_window_level(ui.ctx());
@@ -993,17 +968,15 @@ impl ThrottleApp {
         }
     }
 
-    /// Right click menu of a plot built with `plot::rate_plot(id)`: reset
-    /// the view, then the same plot options as the View menu. The header
-    /// plot also offers its history length; the detail plot's is fixed.
-    fn plot_context_menu(&mut self, response: &egui::Response, id: &'static str, header: bool) {
+    /// Right click menu for the process history plot.
+    fn plot_context_menu(&mut self, response: &egui::Response, id: &'static str) {
         response.context_menu(|ui| {
             if ui.button("Reset view").clicked() {
                 plot::reset_view(ui.ctx(), id);
                 ui.close();
             }
             ui.separator();
-            if plot_options(ui, &mut self.settings.view, header) {
+            if plot_options(ui, &mut self.settings.view) {
                 self.save_settings();
             }
         });
@@ -1206,81 +1179,6 @@ impl ThrottleApp {
         }
     }
 
-    /// The header line: app name, total Down / Up rates and process count.
-    fn draw_totals_line(&self, ui: &mut egui::Ui, snap: &Snapshot) {
-        ui.horizontal(|ui| {
-            ui.heading("Throttle");
-            ui.separator();
-            ui.label(
-                self.numeric(
-                    egui::RichText::new(format!("Down {}", humanize_rate(snap.total_down_rate)))
-                        .color(self.accents.down)
-                        .strong(),
-                ),
-            );
-            ui.label(
-                self.numeric(
-                    egui::RichText::new(format!("Up {}", humanize_rate(snap.total_up_rate)))
-                        .color(self.accents.up)
-                        .strong(),
-                ),
-            );
-            ui.separator();
-            ui.label(format!("{} processes", snap.processes.len()));
-            if let Some(text) = self.total_plot_hint.text() {
-                ui.separator();
-                ui.weak(text);
-            }
-        });
-    }
-
-    fn draw_top_panel(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        if self.settings.view.compact {
-            // Only the totals line. Its own id keeps the full panel's
-            // resized height for when compact mode is turned off again.
-            egui::Panel::top("top_panel_compact").show(ui, |ui| {
-                ui.add_space(4.0);
-                self.draw_totals_line(ui, snap);
-                ui.add_space(4.0);
-            });
-            return;
-        }
-        egui::Panel::top("top_panel")
-            .resizable(true)
-            .default_size(self.settings.panels.plot_height.unwrap_or(120.0))
-            .min_size(70.0)
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                self.draw_totals_line(ui, snap);
-
-                // Let the plot fill the panel's remaining height rather than
-                // requesting an explicit one. An explicit height derived from
-                // available_height() makes the content's reported size disagree
-                // with the drag target each frame, which egui persists as the new
-                // panel size and turns into a resize feedback loop. Filling avoids
-                // that.
-                let plot = plot::rate_plot("total_plot").show(ui, |pui| {
-                    let view = &self.settings.view;
-                    pui.line(plot::plot_line(
-                        view,
-                        "Down",
-                        &self.total_down_hist,
-                        self.accents.down,
-                    ));
-                    pui.line(plot::plot_line(
-                        view,
-                        "Up",
-                        &self.total_up_hist,
-                        self.accents.up,
-                    ));
-                    plot::plot_navigation(pui);
-                    pui.auto_bounds()
-                });
-                self.total_plot_hint = PlotHint::from(&plot);
-                self.plot_context_menu(&plot.response, "total_plot", true);
-            });
-    }
-
     fn draw_detail_panel(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         // Always visible; shows a hint until a process is selected.
         let stats = self
@@ -1363,7 +1261,7 @@ impl ThrottleApp {
                         pui.auto_bounds()
                     });
                 self.detail_plot_hint = PlotHint::from(&plot);
-                self.plot_context_menu(&plot.response, "detail_plot", false);
+                self.plot_context_menu(&plot.response, "detail_plot");
             });
     }
 
@@ -1405,14 +1303,42 @@ impl ThrottleApp {
         });
     }
 
+    fn cache_process_visual(&mut self, ctx: &egui::Context, key: &str, path: &str) {
+        if !self.process_visual_attempted.insert(key.to_string()) {
+            return;
+        }
+        if let Some(visual) = crate::process_visual::load(path) {
+            self.process_names.insert(key.to_string(), visual.name);
+            let image = egui::ColorImage::new([16, 16], visual.pixels);
+            let texture = ctx.load_texture(
+                format!("process-icon-{key}"),
+                image,
+                egui::TextureOptions::LINEAR,
+            );
+            self.process_icons.insert(key.to_string(), texture);
+        }
+    }
+
     fn draw_table(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let ctx = ui.ctx().clone();
+        for (key, stats) in &snap.processes {
+            self.cache_process_visual(&ctx, key, &stats.exe_path);
+        }
+        let filter_term = self.filter.trim().to_lowercase();
+
         // Owned, sorted list of (lowercase key, stats). The key is used for all
         // rule commands per the shared contract.
         let total = snap.processes.len();
         let mut rows: Vec<(String, ProcessStats)> = snap
             .processes
             .iter()
-            .filter(|(_, v)| matches_filter(v, &self.filter))
+            .filter(|(key, v)| {
+                matches_filter(v, &self.filter)
+                    || self
+                        .process_names
+                        .get(*key)
+                        .is_some_and(|name| name.to_lowercase().contains(&filter_term))
+            })
             .filter(|(_, v)| !self.settings.table.active_only || is_active(v))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
@@ -1434,7 +1360,18 @@ impl ThrottleApp {
         rows.sort_by(|a, b| {
             let (a, b) = (&a.1, &b.1);
             let ord = match sort_column {
-                SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortColumn::Name => self
+                    .process_names
+                    .get(&a.exe_path)
+                    .unwrap_or(&a.name)
+                    .to_lowercase()
+                    .cmp(
+                        &self
+                            .process_names
+                            .get(&b.exe_path)
+                            .unwrap_or(&b.name)
+                            .to_lowercase(),
+                    ),
                 SortColumn::Flows => a.flow_count.cmp(&b.flow_count),
                 SortColumn::Down => a.down_rate.cmp(&b.down_rate),
                 SortColumn::Up => a.up_rate.cmp(&b.up_rate),
@@ -1655,10 +1592,26 @@ impl ThrottleApp {
                 }
             };
             row.col(|ui| {
-                egui::Label::new(content)
-                    .wrap_mode(egui::TextWrapMode::Truncate)
-                    .selectable(false)
-                    .ui(ui);
+                if column == TableColumn::Name {
+                    ui.horizontal(|ui| {
+                        if let Some(texture) = self.process_icons.get(key) {
+                            ui.add(
+                                egui::Image::new((texture.id(), egui::vec2(16.0, 16.0)))
+                                    .fit_to_exact_size(egui::vec2(16.0, 16.0)),
+                            );
+                        }
+                        let name = self.process_names.get(key).unwrap_or(&stats.name);
+                        egui::Label::new(egui::RichText::new(name))
+                            .wrap_mode(egui::TextWrapMode::Truncate)
+                            .selectable(false)
+                            .ui(ui);
+                    });
+                } else {
+                    egui::Label::new(content)
+                        .wrap_mode(egui::TextWrapMode::Truncate)
+                        .selectable(false)
+                        .ui(ui);
+                }
             });
         }
 
@@ -2149,7 +2102,6 @@ impl eframe::App for ThrottleApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Drain pending snapshots even while hidden: the channel is unbounded.
         let incoming: Vec<Snapshot> = self.snapshot_rx.try_iter().collect();
-        let keep = self.settings.view.history_secs.max(1);
         let mut fresh = false;
         let now = Instant::now();
         let mut countdown_started = false;
@@ -2163,10 +2115,6 @@ impl eframe::App for ThrottleApp {
                 countdown_started |=
                     watch.sample(rate, now) == finish_watch::Event::CountdownStarted;
             }
-            self.total_down_hist.push(snap.total_down_rate as f64);
-            self.total_up_hist.push(snap.total_up_rate as f64);
-            trim_front(&mut self.total_down_hist, keep);
-            trim_front(&mut self.total_up_hist, keep);
             self.last_snapshot = snap;
             fresh = true;
         }
@@ -2261,7 +2209,7 @@ impl eframe::App for ThrottleApp {
         }
 
         // Keep ticking (and draining snapshots) while hidden to the tray.
-        ctx.request_repaint_after(Duration::from_millis(500));
+        ctx.request_repaint_after(Duration::from_secs(1));
     }
 
     /// Only the window geometry is persisted by eframe; the rest of the
@@ -2307,7 +2255,6 @@ impl eframe::App for ThrottleApp {
         self.draw_menu_bar(ui);
         self.draw_update_banner(ui);
         self.draw_finish_banner(ui);
-        self.draw_top_panel(ui, &snap);
         self.draw_detail_panel(ui, &snap);
         self.draw_table(ui, &snap);
         self.draw_limit_modal(&ctx);
@@ -2403,14 +2350,6 @@ fn steady_rows(ui: &mut egui::Ui) {
         &mut widgets.open,
     ] {
         state.bg_stroke = egui::Stroke::NONE;
-    }
-}
-
-/// Drop the oldest samples so at most `keep` remain.
-fn trim_front(hist: &mut Vec<f64>, keep: usize) {
-    if hist.len() > keep {
-        let excess = hist.len() - keep;
-        hist.drain(0..excess);
     }
 }
 
@@ -2553,9 +2492,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_history_matches_view_default() {
-        assert_eq!(View::default().history_secs, TOTAL_HISTORY_LEN);
-        assert!(HISTORY_CHOICES.iter().any(|(s, _)| *s == TOTAL_HISTORY_LEN));
+    fn default_plot_line_width_is_available() {
         let width = View::default().plot_line_width;
         assert!(LINE_WIDTH_CHOICES.iter().any(|(w, _)| *w == width));
     }
@@ -2654,15 +2591,6 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), TableColumn::ALL.len());
-    }
-
-    #[test]
-    fn trim_front_keeps_the_newest() {
-        let mut hist: Vec<f64> = (0..10).map(f64::from).collect();
-        trim_front(&mut hist, 3);
-        assert_eq!(hist, vec![7.0, 8.0, 9.0]);
-        trim_front(&mut hist, 5);
-        assert_eq!(hist.len(), 3);
     }
 
     #[test]

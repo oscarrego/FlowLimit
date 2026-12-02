@@ -139,7 +139,7 @@ where
 const FLOW_EVENT_LOG_LIMIT: u32 = 10;
 /// How often the aggregator re-reads the kernel socket tables so late-created
 /// sockets (especially wildcard UDP/QUIC) get attributed.
-const TABLE_REFRESH: Duration = Duration::from_secs(2);
+const TABLE_REFRESH: Duration = Duration::from_secs(5);
 
 /// Flow-event thread: bootstrap existing connections, then track flow
 /// establishment/teardown to keep the 5-tuple to process map current.
