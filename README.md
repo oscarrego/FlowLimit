@@ -29,7 +29,8 @@ proxy. In that case, set the rule on the proxy process shown in Throttle.
 - Run `start.bat` to open the Vite UI preview in your browser. Node.js is
   required; the script installs the preview dependency on first run.
 - Run `build.bat` to compile the release app and create a timestamped installer
-  under `outputs`. A stable Rust toolchain and Inno Setup 6 are required.
+  and a standalone `Throttle-Uninstall.exe` under `outputs`. A stable Rust
+  toolchain and Inno Setup 6 are required.
 - The installer includes the WinDivert runtime files, creates Start Menu
   shortcuts, and registers an uninstaller.
 

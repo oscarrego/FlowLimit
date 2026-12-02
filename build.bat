@@ -15,13 +15,14 @@ if not defined THROTTLE_VERSION (
 if not exist "%STAGE%" mkdir "%STAGE%"
 
 echo Building Throttle %THROTTLE_VERSION%...
-cargo build --release
+cargo build --release --bin throttle --bin throttle-uninstaller
 if errorlevel 1 exit /b %errorlevel%
 
 copy /y target\release\throttle.exe "%STAGE%\throttle.exe" >nul || exit /b 1
 copy /y vendor\WinDivert-2.2.2-A\x64\WinDivert.dll "%STAGE%\WinDivert.dll" >nul || exit /b 1
 copy /y vendor\WinDivert-2.2.2-A\x64\WinDivert64.sys "%STAGE%\WinDivert64.sys" >nul || exit /b 1
 copy /y vendor\WinDivert-2.2.2-A\LICENSE "%STAGE%\WinDivert-LICENSE.txt" >nul || exit /b 1
+copy /y target\release\throttle-uninstaller.exe "%OUT%\Throttle-Uninstall.exe" >nul || exit /b 1
 
 set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
 if not exist "%ISCC%" set "ISCC=%ProgramFiles%\Inno Setup 6\ISCC.exe"
@@ -35,4 +36,5 @@ if not exist "%ISCC%" (
 if errorlevel 1 exit /b %errorlevel%
 echo.
 echo Build complete: %CD%\%OUT%
-echo Setup installs Throttle and registers its Windows uninstaller.
+echo Setup: %CD%\%OUT%\Throttle-Setup.exe
+echo One-click uninstaller: %CD%\%OUT%\Throttle-Uninstall.exe
